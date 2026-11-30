@@ -9,9 +9,10 @@ case "${1:-help}" in
   stop) docker compose stop ;;
   status) docker compose ps; docker compose exec -T worker node -e 'console.log(require("fs").readFileSync("/data/status.json","utf8"))' ;;
   logs) docker compose logs --tail 100 -f "${2:-worker}" ;;
+  gaps) docker compose exec -T api node - "${@:2}" < ops/gaps.cjs ;;
   plan) docker compose exec -e OUTPUT_DIR=/tmp/prover-plan worker m3tering-prover plan ;;
   network) docker compose exec worker m3tering-prover network-status ;;
   recover) test -n "${2:-}" || { echo 'Usage: ./node recover /data/batches/BATCH'; exit 1; }; docker compose exec -e OUTPUT_DIR="$2" worker m3tering-prover recover ;;
   backup) mkdir -p backups; umask 077; docker compose exec -T db pg_dump -U m3tering -d m3tering -Fc > "backups/queue-$(date -u +%Y%m%dT%H%M%SZ).dump"; echo 'Database backup written to backups/ (also preserve the proofs volume).' ;;
-  *) echo 'Usage: ./node {setup|start|update|build|stop|status|logs [api|worker]|plan|network|recover BATCH|backup}' ;;
+  *) echo 'Usage: ./node {setup|start|update|build|stop|status|logs [api|worker]|gaps [--json]|plan|network|recover BATCH|backup}' ;;
 esac

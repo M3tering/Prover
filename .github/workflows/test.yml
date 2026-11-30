@@ -51,6 +51,7 @@ jobs:
           cache: npm
           cache-dependency-path: streamr-client/package-lock.json
       - run: npm ci --prefix streamr-client
+      - run: node --test ops/test/*.test.cjs
       - run: npm test --prefix streamr-client
         env:
           TEST_DATABASE_URL: postgres://m3tering:validation-only@localhost:5432/m3tering

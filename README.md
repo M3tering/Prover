@@ -26,11 +26,15 @@ For public HTTPS, point a hostname at your server and place nginx or another TLS
 ./node logs api       # ingestion / Streamr status
 ./node logs worker    # schedule and batch status
 ./node network        # read SP1 credit balance and quoted price
+./node gaps           # pending actions and all missing nonce ranges
+./node gaps --json    # the same read-only report as JSON
 ./node backup         # PostgreSQL backup under backups/
 ./node stop           # retains all data
 ```
 
 Also back up the `proofs` Docker volume, which contains paid requests, proofs, signed transactions and receipts. Restore the database and proof files together. Inspect batch `host.log` files in that volume for detailed preflight failures. No public endpoint can trigger spending; the worker is controlled by private configuration.
+
+`./node gaps` compares stored nonces with the current on-chain state at a canonical block hash. It reports each active meter's on-chain nonce, pending count, received range and missing ranges, including gaps before the first queued action. It checks through the highest stored nonce; it cannot identify readings that have never reached the node beyond that point. The database transaction is read-only and uses a consistent snapshot. Records already consumed on-chain are excluded even if bookkeeping is delayed; records marked verified above the on-chain nonce are flagged for investigation. A failed database/RPC check exits nonzero instead of reporting an empty queue. The command runs in the API container and does not start proving or require the worker to be running. It streams `ops/gaps.cjs` from the checkout, so the command can be updated without rebuilding images.
 
 ### Receiving actions
 

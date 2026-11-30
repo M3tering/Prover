@@ -30,6 +30,7 @@ jobs:
           cache-dependency-path: streamr-client/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev protobuf-compiler
       - run: cargo fmt --all -- --check
+      - run: node --test ops/test/*.test.cjs
       - run: cargo test --locked -p m3tering-protocol -p m3tering-prover
       - run: npm ci --prefix streamr-client
       - run: npm test --prefix streamr-client
