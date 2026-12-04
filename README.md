@@ -1,202 +1,135 @@
 # M3tering Prover 🐻‍❄️
 
-The prover validates signed meter actions, aggregates energy and produces SP1 proofs for sparse [Rollup](https://github.com/M3tering/Rollup) state updates. The host reads only selected storage words and signing keys, plans a batch that fits its gas budget, proves the transition, and submits the resulting absolute replacements.
+The M3tering Prover takes signed energy readings from meters and commits their cumulative watt-hours and nonces to Ethereum. The API validates incoming readings and queues them in PostgreSQL. The worker groups consecutive readings, executes the accounting program locally, requests a Groth16 proof from the SP1 network, and submits the verified update to the [M3tering Rollup](https://github.com/M3tering/Rollup/tree/propter-polar-bear). Other contracts can read the resulting state directly from the Rollup.
 
 ## Run a node
 
-Install Docker Engine / Docker Desktop with Compose. From this repository:
+Install Docker with Compose. The setup wizard defaults to Sepolia. Have the Rollup address, an Ethereum RPC URL, a submission wallet, and an SP1 account ready. The RPC must support block-hash-pinned `eth_call` (EIP-1898) and state overrides for `eth_estimateGas`. Paid proving requires ETH for the commit and PROVE credits on SP1.
 
 ```sh
+git clone --branch propter-polar-bear https://github.com/M3tering/Prover.git
+cd Prover
 ./node setup
 ./node start
 ./node status
+curl -fsS http://127.0.0.1:19000/health
 ```
 
-Setup asks for the RPC URL, deployed Rollup address, Ethereum/SP1 credentials, optional Streamr stream, and proof interval. Secrets are saved in a private, git-ignored `.env`; do not share that file. The normal installation pulls images built by GitHub Actions; it does not compile Rust or SP1 locally. `./node update` pulls the newest published branch images. Pin `PROVER_IMAGE` and `API_IMAGE` to the release's `@sha256:...` digests for an exact deployment, rather than following a moving branch tag.
+Setup writes a private `.env`. You can enable ingestion first and turn on paid work later with `PROVING_ENABLED=true`. Run `./node start` after editing configuration. Set `STREAM_ID` to subscribe to Streamr, and `STREAMR_PRIVATE_KEY` if that subscription needs an authenticated identity. Only the worker receives the Ethereum and SP1 spending keys.
 
-The publishing workflow `.github/workflows/images.yml` runs protocol/ingestion tests, builds both Docker targets on GitHub-hosted runners, executes the real SP1 guest in the worker image, and publishes only after its checks pass. Images are `ghcr.io/m3tering/prover:propter-polar-bear` (worker) and `ghcr.io/m3tering/prover:propter-polar-bear-api` (API), with immutable commit-specific `sha-COMMIT` tags as well. Publishing uses GitHub's built-in token; it needs no Ethereum key or proving credits. It never buys a proof. Existing production `main` image tags are not overwritten by this workflow.
+The API listens on loopback port 19000 by default. To accept public HTTPS, point your hostname at the server, install a TLS certificate, and proxy requests to that port. See the [nginx example](ops/test-prover.nginx.conf). Each database belongs to one chain and Rollup. Run one worker per deployment and submission wallet.
 
-To build from source instead, run `./node build`, then `./node start`. Source builds are large: prefer at least 8 GB RAM and 15 GB free disk space. The checked-in Dockerfile pins base-image digests; Rust 1.99.1, Cargo.lock, package-lock.json and SP1 6.3.1 pin application inputs. The guest ELF is checked in with its SHA-256 and program vkey manifest and verified during the image build. OS security packages are resolved at image build time; published image digests identify the exact runtime. Images target Linux amd64; Docker can emulate this on ARM machines, with a performance penalty. `WORKER_MEMORY` sets the worker memory limit (default 4 GB). `WORKER_SHM_SIZE` sets its shared-memory ceiling (default 1 GB); Docker's default 64 MB can crash SP1 native execution on batches larger than the small fixture. This ceiling is allocated on demand and still counts toward the worker memory limit.
+## Submit a reading
 
-Compose runs three persistent services: PostgreSQL, an HTTP/Streamr ingestion API, and the scheduled proving worker. The API does **not** receive the Ethereum/SP1 spending keys. PostgreSQL is internal; HTTP binds only to `127.0.0.1:19000`. Database and proof artifacts survive restarts and `docker compose down`; **do not use `down -v`** unless intentionally deleting all state. Each database is bound to one chain and Rollup address.
+The M3ter NFT owner registers the meter's 32-byte Ed25519 public key with `setPublicKey(id, key)` on the Rollup. A fresh meter starts at nonce 1. Send one JSON object or an array to `POST /batch-payloads`, or publish the same JSON to the configured Streamr stream.
 
-For public HTTPS, point a hostname at your server and place nginx or another TLS proxy in front of port 19000. `ops/test-prover.nginx.conf` is the configuration for `test-prover.m3ter.ing`. Obtain a trusted certificate with Certbot. Do not expose a plaintext public port as a substitute for HTTPS.
+| JSON field | Encoding |
+| --- | --- |
+| `m3ter_id` | Numeric meter ID |
+| `message` | Hex encoding of the 4-byte nonce, 4-byte energy in milliwatt-hours, then the 64-byte Ed25519 signature |
+
+Both integers are unsigned and big-endian. Sign the first eight **raw bytes**. For nonce 1 and 600 mWh, those bytes are `0000000100000258`. Append the signature in hex. The API accepts an optional `0x` prefix and ignores data after the first 72 bytes. The signature covers only nonce and energy. Use a fresh signing key when resetting a production meter to nonce 1 to prevent replay of historical readings.
 
 ```sh
-./node logs api       # ingestion / Streamr status
-./node logs worker    # schedule and batch status
-./node network        # read SP1 credit balance and quoted price
-./node gaps           # pending actions and all missing nonce ranges
-./node gaps --json    # the same read-only report as JSON
-./node backup         # PostgreSQL backup under backups/
-./node stop           # retains all data
+# reading.json contains {"m3ter_id":7,"message":"<signed reading in hex>"}
+curl -sS -H 'Content-Type: application/json' --data-binary @reading.json \
+  http://127.0.0.1:19000/batch-payloads
 ```
 
-Also back up the `proofs` Docker volume, which contains paid requests, proofs, signed transactions and receipts. Restore the database and proof files together. Inspect batch `host.log` files in that volume for detailed preflight failures. No public endpoint can trigger spending; the worker is controlled by private configuration.
+| HTTP status | Meaning |
+| --- | --- |
+| 202 | Read the `accepted`, `duplicates`, and `discarded` counts. A batch can have zero accepted readings. |
+| 400 / 413 | Correct malformed JSON or split the request. Limits are 256 KiB and, by default, 1,000 entries. |
+| 429 / 503 | The API is busy or a dependency is unavailable. Retry the same readings. |
 
-`./node gaps` compares stored nonces with the current on-chain state at a canonical block hash. It reports each active meter's on-chain nonce, pending count, received range and missing ranges, including gaps before the first queued action. It checks through the highest stored nonce; it cannot identify readings that have never reached the node beyond that point. The database transaction is read-only and uses a consistent snapshot. Records already consumed on-chain are excluded even if bookkeeping is delayed; records marked verified above the on-chain nonce are flagged for investigation. A failed database/RPC check exits nonzero instead of reporting an empty queue. The command runs in the API container and does not start proving or require the worker to be running. It streams `ops/gaps.cjs` from the checkout, so the command can be updated without rebuilding images.
+The first valid reading stored for a given meter and nonce wins. An identical retry counts as a duplicate while queued. A conflicting reading, invalid signature, or already-consumed nonce is discarded individually. Higher nonces can wait in the queue until their predecessors arrive. Other meters can continue.
 
-### Receiving actions
+## Operate the worker
 
-Both transports accept a JSON array or a single action object:
+The worker checks the queue on startup and again after each run. The default delay is 12 hours (`PROVE_INTERVAL_SECONDS=43200`). It checks finalized meter state for queue eligibility, then checks current words and keys before buying a proof. Before submission it verifies the returned proof, simulates the transaction, and checks gas and ETH funding again.
 
-```json
-[{"m3ter_id": 7, "message": "<144 hex characters: 8 signed bytes followed by 64 signature bytes>"}]
+| Command | Use |
+| --- | --- |
+| `./node status` | Show service and worker status. |
+| `./node gaps` or `./node gaps --json` | Compare stored nonces with on-chain state. Missing ranges are inclusive and end at each meter's highest received nonce. RPC or database failures exit nonzero. |
+| `./node logs api` / `./node logs worker` | Follow ingestion or batch activity. |
+| `./node network` | Read the SP1 credit balance and current quote. |
+| `./node plan` | Plan a batch from eligible queue entries without purchasing a proof. |
+| `./node backup` | Back up PostgreSQL to `backups/`. Back up the Compose `proofs` volume separately and restore both together. |
+| `./node stop` | Stop services and keep volumes. `docker compose down -v` deletes the volumes. |
+
+### Recovery
+
+Each attempt has a directory under `/data/batches/` in the worker's `proofs` volume. Use `host.log` for diagnostics, `request.json` for the SP1 Explorer request ID, and `receipt.json` for the Ethereum transaction hash.
+
+| Situation | Worker behavior |
+| --- | --- |
+| Pending SP1 request, timeout, or RPC outage | Retains the saved attempt and checks it again. |
+| SP1 confirms successful execution followed by a terminal proving failure | Checks the public-values hash against the saved statement and records the decision in `terminal-failure.json`. If readings are still pending, it refreshes the queue and allows one paid replacement under the configured limits. Its records live in `replacement/` inside the original directory. |
+| Original readings already committed | Records the attempt as superseded. |
+| Saved proof or signed Ethereum transaction | Revalidates the proof or recovers the saved transaction. A confirmed canonical receipt lets the host mark the selected actions consumed. |
+| Paid marker without a request ID, or terminal failure of the replacement | Pauses new purchases for operator review. Check `./node status`, the batch records, and SP1 history before acting. |
+
+The replacement allowance survives restarts. SP1 selects the prover through its auction. Keep failed attempts for audit. To resume a known paid attempt directly, run `./node recover /data/batches/BATCH_DIRECTORY`, using its `replacement/` subdirectory when recovering the replacement.
+
+### Capacity and cost
+
+`MAX_ACTIONS` limits meter readings. `MAX_SLOTS` limits changed storage words. Hundreds of actions from one meter can update a single word, so the two limits address different costs. Local preflight measures execution cycles and prover gas units (PGU) with 10% headroom. The scheduler can halve the action cap on a local admission failure before purchase.
+
+Set `MAX_PRICE_PER_PGU` to a numeric ceiling or `auto` for SP1's quoted maximum. `MAX_PROOF_COST_WEI` caps the cost **per request** in PROVE wei. Ethereum fees and wallet reserves have separate settings. See the [configuration example](.env.example).
+
+With the default 15 million gas budgets, 1.5 million fixed allowance, 12,000 overhead per word, and 20% headroom, the host uses these planning ceilings:
+
+| Configured gas model | All words previously nonzero | All words previously zero |
+| --- | ---: | ---: |
+| `current` | 647 | 322 |
+| `glamsterdam-model` | 454 | 90 |
+
+Mixed batches use the individual costs of fresh and reused words. The second row is a configurable forecast. Live gas estimates, block limits, and funding can reduce the admitted batch. See the [budget implementation](host/src/budget.rs).
+
+Local SP1 execution needs RAM and shared memory even when the network generates the proof. Compose defaults to a 4 GB worker memory limit and a 1 GB shared-memory ceiling. On Linux, set `COMPOSE_FILE=compose.yaml:compose.disk-preflight.yaml` in `.env` to use disk-backed trace storage. Monitor free space on Docker's data filesystem. A [measured preflight](benchmarks/preflight-disk-2680.json) handled 2,680 signed actions sharing one word with a 2 GB worker limit.
+
+## Protocol reference
+
+Meter `id` occupies slot `id / 4` (integer division) and lane `id % 4`, counting from the least significant bits. Each 64-bit lane packs a **40-bit Wh account** below a **24-bit nonce**. The guest verifies consecutive signatures and sums the accepted mWh per meter. It adds `floor(sum_mWh / 1000)` to the account once per commit. Two 600 mWh readings in one commit add 1 Wh. In separate commits they add 0 Wh each. Both readings advance the nonce. The guest rejects field overflow and preserves untouched lanes.
+
+`commitState(bytes updates, bytes proof)` takes one 36-byte record per changed word, sorted by strictly increasing slot. Each record contains a 4-byte big-endian slot and its full 32-byte big-endian replacement. On success the Rollup emits the same bytes in `StateCommitted(bytes updates)`.
+
+The guest commits a single 32-byte public value, `keccak256(transcript)`. The transcript concatenates these fields without padding:
+
+```text
+chainId[32] || rollupAddress[20] ||
+(slot[4] || oldWord[32] || newWord[32] || usedKeysHash[32]) for each changed slot
 ```
 
-POST it to `https://YOUR_HOST/batch-payloads` with `Content-Type: application/json`, or publish it to `STREAM_ID`. Only the **first 72 bytes** of `message` are used: the first 144 hexadecimal characters after an optional `0x` prefix. Everything after that prefix is ignored and never stored. The two signed uint32 fields are big-endian nonce and energy in mWh, followed by a 64-byte Ed25519 signature over those eight raw bytes. Short/malformed prefixes and invalid signatures are discarded; the validator never searches the suffix for a valid message.
+The key hash is Keccak-256 over four 32-byte entries in lane order, with the current public key for each changed lane and zero for each unchanged lane. The Rollup reconstructs the transcript from live storage, writes the replacements, and calls the verifier. A verification failure reverts the entire update. Another commit changing a touched word, or rotation of a used key, invalidates a pending proof. Disjoint words can advance independently. See the [transition code](lib/src/transition.rs) and [encoding fixture](fixtures/encoding.json).
 
-Ingestion is permissive per entry; storage stays strict. Each retained action must have a valid meter ID and nonce, a valid signature against the **current Rollup key**, and a nonce above the on-chain consumed nonce. Accounting fields come only from signed bytes. Invalid or already-consumed entries are discarded without blocking valid entries in the batch. Identical queued retries deduplicate, even with different ignored suffixes. Conflicts at the same meter/nonce are discarded: the first valid stored action wins. A database unique constraint enforces this under concurrent arrivals. Nonce gaps may be queued and wait for missing predecessors before proving.
+## Build and contribute
 
-HTTP returns **202** with `{ "accepted": 1, "duplicates": 1, "discarded": 2 }` counts, even when every entry is discarded. An empty array returns all-zero counts. Acknowledgement does not mean every submitted entry was stored or proved. Malformed JSON still returns 400; the 256 KiB request-body and 1,000-entry batch limits return 413. Congestion and RPC/database failures return retryable 429/503 responses. Infrastructure failures do not masquerade as successful discards, and a failed database transaction rolls back its writes. Streamr logs all three counts; publishers should retain/retry data or use HTTPS acknowledgements when delivery confirmation is needed.
+| Directory | Contents |
+| --- | --- |
+| [lib](lib) and [program](program) | Shared accounting and wire format, and the SP1 guest that commits the transition. |
+| [host](host) | Batch planning, preflight, proof requests, and Ethereum submission. |
+| [streamr-client](streamr-client) | HTTP and Streamr ingestion, database migrations, scheduling, and recovery. |
+| [release](release) and [fixtures](fixtures) | Packaged guest ELF, verification key manifest, and reproducible test inputs. |
 
-`GET /health` checks the API/database and reports chain, Rollup and Streamr status; it does not claim that a paid proof has succeeded. A fresh Rollup starts every account and nonce at zero. Meter owners must call `setPublicKey(id,key)`, then meters must start with nonce **1**. Old high-nonce traffic is not a substitute for a genesis checkpoint. The new node uses an independent database. Signatures cover only nonce and energy, without a chain, Rollup address or genesis identifier. Reusing a signing key after resetting nonces therefore allows historical signatures to validate again when their nonces fit. Use a new signing key for a production reset, or explicitly design a versioned signing domain; the requested Sepolia test reset uses the supplied existing meter 7 key.
+The [image workflow](.github/workflows/images.yml) builds Linux amd64 worker and API images. `./node update` pulls the configured images. For reproducible deployments pin `PROVER_IMAGE` and `API_IMAGE` by digest. To compile both locally, use `./node build`.
 
-### Scheduling, budgets and recovery
-
-Set `PROVING_ENABLED=true` to permit paid work. `PROVE_INTERVAL_SECONDS` controls the delay after a run finishes before the next run starts (default 43,200 seconds / 12 hours). The worker checks the queue on startup, serializes its batches, automatically halves the action cap after a local cycle/PGU admission failure (before any purchase), and checks signatures/nonces again before selecting eligible actions. Nonce gaps wait without blocking unrelated meters. Consumed queue entries are retained for audit. A confirmed/finalized chain read is used for queue cleanup; the proof host performs its own current-state checks.
-
-The host chooses a batch within its mixed fresh/reused slot gas budget, then measures storage-writing gas on the live chain using `eth_estimateGas` with a simulation-only verifier override, shrinks the batch if necessary, reserves verifier overhead and 20% headroom, checks wallet funding and guest identity, and executes locally before purchasing a proof. `MAX_PRICE_PER_PGU=auto` uses the SP1 network's quoted maximum price per PGU, with no added percentage buffer. Set a numeric value for a fixed cap, and optionally `MAX_PROOF_COST_WEI` for an absolute per-proof PROVE limit. Ethereum gas limits do not bound the price of PROVE. Network credit and Ethereum balance checks fail before purchase when insufficient.
-
-SP1's network generates the proof; the local guest execution validates the transition and estimates cycles/PGU first. There is no fixed 666-action protocol limit. `MAX_ACTIONS`, `MAX_PROVER_CYCLES` and `MAX_PROVER_PGU` are configurable admission limits, while the worker's RAM and shared-memory capacity constrain execution. Increasing an action limit alone does not provide more execution memory.
-
-For larger preflights on Linux hosts with limited RAM, `compose.disk-preflight.yaml` mounts a dedicated disk-backed Docker volume at the worker's `/dev/shm`. The kernel can reclaim file-backed trace pages under memory pressure. This trades disk space and I/O for a smaller resident trace working set; the container memory limit still applies. Enable it with these entries in your private `.env`:
-
-```dotenv
-COMPOSE_FILE=compose.yaml:compose.disk-preflight.yaml
-WORKER_MEMORY=2g
-MAX_ACTIONS=3000
-MAX_PROVER_CYCLES=500000000
-MAX_PROVER_PGU=500000000
-```
-
-Then run `./node start`. The overlay initializes the volume for the non-root worker and preserves the existing database/proof volumes. `WORKER_SHM_SIZE` controls the ordinary tmpfs setup; the disk-backed mount instead uses the Docker volume's filesystem capacity. Keep ample free space on Docker's data filesystem and monitor it alongside memory. SP1 normally unlinks trace files on exit, but interrupted executions can leave files behind; stop all workers using the volume before inspecting or clearing stale trace files. Run only one worker for a deployment. Disk-backed traces do not alter the guest, statement or SP1 gas-accounting chunk settings. Larger limits are ceilings, not a guarantee that every workload fits; fee, credit and on-chain gas checks remain active.
-
-On the 4 GB deployment host without swap, a preflight-only test of 2,680 signed actions sharing one word passed with a 2 GB memory limit and disk-backed shared memory: 277,561,712 cycles and 328,343,274 PGU. Its output matched the host transition, and trace files were removed on exit. The same workload had exceeded the former 1 GB tmpfs-worker memory limit. Results are recorded in `benchmarks/preflight-disk-2680.json`; this is a measured workload, not a universal maximum batch size. The normal host adds 10% cycle/PGU headroom before comparing reports with the configured limits.
-
-A durable marker is written **before** requesting a paid proof. The returned request ID is saved immediately; the worker automatically recovers that same request after a timeout or restart. Saved proofs are reverified and reused while their old state/keys remain current. Ethereum transactions are signed and saved before broadcasting, so recovery rebroadcasts identical bytes/hash. Only a successful, confirmed, canonical receipt marks selected messages consumed. An ambiguous paid request without a saved request ID pauses further buying; inspect the SP1 request history and recover its ID before proceeding. Stale proofs or reverted transactions also require operator review instead of automatic repurchase.
-
-If SP1 reports an unfulfillable request with successful execution and a proving failure, the worker checks the network's public-values hash against the saved statement. It records that decision in `terminal-failure.json`, rechecks the finalized meter state and the queue, then allows one fresh paid request under the same spending limits. SP1 selects the operator through the normal auction. Both attempts remain in the proofs volume, with the replacement in the original batch's `replacement/` directory. A restart recovers that same replacement. If the replacement fails terminally, `./node status` identifies the request for operator review. RPC outages and pending requests retain the existing attempt. If the original readings are already committed, the worker records a superseded batch and resumes its schedule.
+The workspace pins Rust 1.99.1 and SP1 6.3.1. Install the matching Succinct toolchain, protobuf compiler and development headers, pkg-config, and OpenSSL development headers for a native build. Run the following from the repository root:
 
 ```sh
-./node recover /data/batches/BATCH_DIRECTORY
-```
-
-Gas, cycle/PGU, fee and credit limits remain configurable in `.env`/Compose. A valid proof cannot guarantee inclusion if another writer changes state or fees change. Use one worker and one submission wallet for this deployment; unrelated wallet activity is not coordinated.
-
-## Repository layout
-
-- `lib`: signed-action accounting, packed state and the shared statement/wire codec.
-- `program`: SP1 guest that executes the transition and commits its 32-byte public value.
-- `host`: RPC/database/file inputs, gas/funding admission, local execution, network proving and transaction submission.
-- `fixtures`: deterministic signed-action input and matching contract encoding.
-- `streamr-client`: gossip ingestion and PostgreSQL schema for the host's queue.
-
-The workspace packages are `m3tering-protocol`, `m3tering-program` and `m3tering-prover`. Protocol documentation lives in this README.
-
-## Protocol
-
-Four meter records share one uint256 word. Meter `id` uses slot `id/4` and lane `id%4`. Each lane contains a uint40 Wh account in its low bits and a uint24 nonce in its high bits. The slot range is uint32, covering meter IDs 0–17,179,869,183.
-
-An action signs exactly eight bytes: uint32 big-endian nonce followed by uint32 big-endian **mWh**. Ed25519 signatures are verified over these exact bytes. Consumed nonces are skipped; a gap or invalid signature stops that meter's accepted prefix. Malformed encodings and field overflows reject the witness.
-
-The guest aggregates accepted mWh per meter and adds `floor(sum/1000)` Wh once per commit. Fractional Wh are discarded between commits. Zero-Wh increments still advance the nonce. Account and nonce limits are 1,099,511,627,775 Wh and 16,777,215. Untouched lanes are preserved, and all selected meters sharing a word produce one update for that word.
-
-Every public key stays fully readable in Rollup storage. Only the current `M3ter.ownerOf(id)` can change it. Zero revokes. Keys are authenticated at commit time; rotating a used key invalidates a pending proof. The prover performs no MPT verification or block-header decoding.
-
-### Wire format
-
-`commitState(bytes updates,bytes proof)` receives strictly ascending **36-byte records**:
-
-```
-uint32 slot || uint256 newWord
-```
-
-Both integers are big endian. Every changed slot has its own four-byte ID and absolute replacement. There are no deltas, modes, block anchors or global sequence parameters.
-
-The guest's public output is `keccak256(transcript)` (32 bytes). The transcript contains chain ID (32 bytes), Rollup address (20), then slot (4), old word (32), new word (32), used-key hash (32) for each update. The prefix is 52 bytes and each record is 100 bytes.
-
-The used-key hash covers four 32-byte entries: the full key for a changed lane and zero for an unchanged lane. The contract reconstructs this transcript from its live old words/keys and the proposed replacements. Old words and keys do not appear in commit calldata. Destination fields prevent proof reuse on another chain/deployment; old words reject stale updates; indices, new words and keys authenticate the exact transition. Count is implicit and the configured SP1 key identifies the program.
-
-The RPC must support EIP-1898 hash-pinned calls and `eth_estimateGas` state overrides. The latter changes only a simulation; real commits always use the actual verifier.
-
-The host pins its RPC reads to one canonical block hash for consistency, but that block is not committed and imposes no expiry. Proofs for disjoint words can coexist. Proofs sharing a word conflict, even when they change different meters in that word. A proof cannot replay after its own successful transition because old words and nonces have changed.
-
-The contract writes in one loop before a static verifier call. Verification failure rolls back all writes and length changes. After success, `StateCommitted(bytes updates)` emits the exact payload for indexers.
-
-## Build and test
-
-Use Rust **1.99.1** and SP1 **6.3.1**. The proving-enabled host needs protobuf/protoc including its well-known `.proto` files (`protobuf-compiler` and `libprotobuf-dev` on Debian), pkg-config and OpenSSL development headers. Install SP1 from the official Succinct distribution, pinning `sp1up --version v6.3.1`.
-
-```sh
+npm ci --prefix streamr-client
+npm test --prefix streamr-client
+node --test ops/test/*.test.cjs
 cargo fmt --all -- --check
 cargo test --locked -p m3tering-protocol -p m3tering-prover
-cargo build --locked -p m3tering-prover --features proving
 ./ops/build-guest
 SP1_ELF=elf/m3tering-program WITNESS_FILE=fixtures/input.json \
   cargo run --locked -p m3tering-prover --features proving -- execute-fixture
 ```
 
-`execute-fixture` executes the actual guest locally, verifies that its public output matches the shared transition code and prints the program verification key. It neither buys a proof nor submits an Ethereum transaction. Re-derive the key after changing the guest, dependencies or toolchain. Set that key and the target-chain verifier/M3ter addresses before deployment. The Sepolia Rollup permits only its deploying wallet to change the vkey and disables that setter on other chains.
+The PostgreSQL integration test requires `TEST_DATABASE_URL` pointing to a **disposable test database**. It truncates the queue table. The guest fixture runs locally without a proof purchase.
 
-The guest build script normalizes dependency paths embedded in Rust panic locations to the original build's prefix. Those bytes affect the verification key even when execution is otherwise identical. This does not require creating that directory locally. CI requires the rebuilt guest to match the packaged ELF byte for byte.
+For a standalone host invocation, export configuration in the shell, set a unique `OUTPUT_DIR`, and choose either `DATABASE_URL` (migrated queue with ready actions) or `ACTIONS_FILE` (JSON keyed by meter ID, with ordered arrays of eight-byte `message` and 64-byte `signature` hex strings). Run `cargo run --locked -p m3tering-prover -- plan` to inspect the transition. Use `cargo run --locked -p m3tering-prover --features proving -- run` to purchase and submit after preflight.
 
-When releasing a guest change, copy the rebuilt `elf/m3tering-program` to `release/program.elf`, regenerate `release/program.sha256` with `sha256sum release/program.elf`, and update `release/program-build.json` with the new key, checksum and source revision. Commit these together with the source change. The Protocol workflow also checks the rebuilt guest's verification key against that manifest; the image workflow checks and executes the packaged guest. Review both workflows before deploying a new release.
-
-To regenerate the cross-language fixtures:
-
-```sh
-FIXTURE_DIR="$PWD/fixtures" cargo test --locked -p m3tering-protocol --test protocol end_to_end_and_export
-```
-
-Copy `fixtures/encoding.json` to the Rollup repository's `test/fixtures/statement.json` when releasing a coordinated codec change. Unit/integration tests cover signatures, mWh/Wh conversion, truncation, capacities, shared words, statement bindings and four-byte slots. Budget tests check the largest admitted homogeneous batch and rejection of one additional slot. CI also builds and executes the guest.
-
-## Inputs and operation
-
-Copy `.env.example` values into your process environment. The Rust host does not automatically load dotenv files. Set `RPC_URL`, `ROLLUP_ADDRESS`, a unique `OUTPUT_DIR`, and exactly one input source:
-
-- `ACTIONS_FILE`: JSON object keyed by decimal meter IDs, with arrays of `{ "message": "8-byte hex", "signature": "64-byte hex" }`.
-- `DATABASE_URL`: PostgreSQL queue using `streamr-client/db/migrations/initial_00.sql`.
-
-Actions must be ordered by nonce per meter. Accounting always parses nonce/energy from the signed bytes, never trusts separate database metadata for those values. The host reads `wordCount()` before `words(slot)`; unallocated slots are zero because the generated array getter reverts beyond its length.
-
-```sh
-# Read state, select a fitting batch and save input.json/transition.json:
-cargo run --locked -p m3tering-prover -- plan
-
-# Buy a network proof and submit only after admission checks pass:
-cargo run --locked -p m3tering-prover --features proving -- run
-```
-
-Each CLI invocation handles one batch. The packaged worker schedules invocations with unique output directories. Keep one submitter per wallet/deployment unless you provide distributed coordination. A local file lock coordinates this host on one machine only.
-
-`run` checks the deployed program key against the local ELF before buying a proof. It locally executes the guest, validates the expected public output, bounds cycles/PGU, checks SP1 credits, and applies an explicit network price cap and timeout. Ethereum `PRIVATE_KEY` and `SP1_PRIVATE_KEY` are separate credentials. Never commit real credentials.
-
-Before submitting, the host verifies the returned proof, checks current words/used keys again, simulates the call, estimates gas, adds 20% headroom and checks the signer's pending ETH balance using maximum fees. Only a successful, sufficiently confirmed, still-canonical receipt allows selected consumed database messages to be marked verified.
-
-Proofs, request IDs, signed transactions and receipts are saved. Use the packaged worker or `recover` to resume a paid attempt. Never delete an unfinished attempt to bypass its safety checks. Standalone host database input requires the current ingestion migrations and `queue_status=ready` preparation by the worker.
-
-## Gas admission and capacity
-
-`MAX_SLOTS=4096` is a selection ceiling, not a promise that 4,096 updates fit in one transaction. The host stops selecting slots when its **mixed** fresh/reused cost estimate exceeds either execution or total gas budget. Selection happens before local proving and paid network requests. It also bounds action count, cycles and PGU.
-
-For K reused words and Z fresh words, with F fixed overhead and H per-word overhead:
-
-```
-current gas = F + H*(K+Z) + 5,000*K + 22,100*Z
-forecast execution = F + H*(K+Z) + 12,200*(K+Z)
-forecast total = forecast execution + 97,920*Z
-```
-
-Defaults: F=1.5m, H=12,000, both budgets=15m. Every result receives 20% headroom, rounded upward. Current total gas is clamped to the transaction/execution cap; budgets also respect the observed block limit. The allowance covers four cold key reads per changed word, loop/transcript work, calldata and event costs. The fixed allowance reserves verifier/proof/array-length overhead and requires deployment-specific calibration.
-
-| Schedule | Default all-reused maximum | Default all-fresh maximum |
-|---|---:|---:|
-| `current` | 647 | 322 |
-| `glamsterdam-model` | 454 | 90 |
-
-Four-byte IDs add one payload byte per slot. At 512 slots, local receipts increased by 6,682 gas over three-byte IDs; the existing conservative overhead still covers it, so admission defaults are unchanged. Actual mock-verifier ceilings at 16,777,216 gas were 1,117 reused / 521 fresh words for ordinary fixture values, or 1,100 / 517 with all-nonzero new words. These exclude real SP1 verification and are **not** production limits. The Rollup README and benchmark JSON contain the receipt measurements.
-
-The Glamsterdam model uses the stated [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and [EIP-8038](https://eips.ethereum.org/EIPS/eip-8038) prices; selecting it does not activate a fork. Choose the schedule and allowances appropriate to the target chain. Higher total state-gas budgets can admit more fresh words only where chain rules permit; execution limits still apply.
-
-A valid proof does not guarantee sufficient gas or inclusion. Reorgs, rotations, concurrent commits, fee changes and other wallet spending can race preflight checks. Oversized local execution is rejected before buying a proof; lower caps and replan. Deployment validation must include a real proof against the intended verifier and gas calibration on the actual target client.
+When changing the guest, rebuild with [ops/build-guest](ops/build-guest), replace `release/program.elf`, regenerate `release/program.sha256`, and update `release/program-build.json` and the deployed program key. [Protocol CI](.github/workflows/test.yml) compares the rebuilt ELF and verification key with the release. For wire changes, regenerate fixtures with `FIXTURE_DIR="$PWD/fixtures" cargo test --locked -p m3tering-protocol --test protocol end_to_end_and_export` and synchronize `fixtures/encoding.json` with the Rollup's `test/fixtures/statement.json`.
