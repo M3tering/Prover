@@ -76,6 +76,8 @@ On the 4 GB deployment host without swap, a preflight-only test of 2,680 signed 
 
 A durable marker is written **before** requesting a paid proof. The returned request ID is saved immediately; the worker automatically recovers that same request after a timeout or restart. Saved proofs are reverified and reused while their old state/keys remain current. Ethereum transactions are signed and saved before broadcasting, so recovery rebroadcasts identical bytes/hash. Only a successful, confirmed, canonical receipt marks selected messages consumed. An ambiguous paid request without a saved request ID pauses further buying; inspect the SP1 request history and recover its ID before proceeding. Stale proofs or reverted transactions also require operator review instead of automatic repurchase.
 
+If SP1 reports an unfulfillable request with successful execution and a proving failure, the worker checks the network's public-values hash against the saved statement. It records that decision in `terminal-failure.json`, rechecks the finalized meter state and the queue, then allows one fresh paid request under the same spending limits. SP1 selects the operator through the normal auction. Both attempts remain in the proofs volume, with the replacement in the original batch's `replacement/` directory. A restart recovers that same replacement. If the replacement fails terminally, `./node status` identifies the request for operator review. RPC outages and pending requests retain the existing attempt. If the original readings are already committed, the worker records a superseded batch and resumes its schedule.
+
 ```sh
 ./node recover /data/batches/BATCH_DIRECTORY
 ```

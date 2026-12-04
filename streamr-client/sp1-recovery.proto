@@ -1,0 +1,17 @@
+syntax = "proto3";
+package network;
+
+// Read-only subset of the Succinct mainnet GetProofRequestDetails wire schema.
+service ProverNetwork {
+  rpc GetProofRequestDetails(RequestById) returns (RequestDetails);
+}
+message RequestById { bytes request_id = 1; }
+message RequestDetails { ProofRequest request = 1; }
+message ProofRequest {
+  bytes request_id = 1;
+  int32 fulfillment_status = 11;
+  int32 execution_status = 12;
+  bytes fulfiller = 14;
+  bytes public_values_hash = 23;
+  int32 error = 36;
+}

@@ -2,6 +2,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const { requestDetails, failurePolicy } = require('./sp1-recovery')
 const { authenticate } = require('./validation')
 
 // Refresh eligibility against one confirmed chain snapshot. A missing nonce waits;
@@ -36,10 +37,11 @@ function unresolved(root) {
   if (!fs.existsSync(root)) return []
   return fs.readdirSync(root).filter(name => {
     const dir = path.join(root, name)
-    return fs.existsSync(path.join(dir, 'paid-attempt.json')) && !fs.existsSync(path.join(dir, 'complete.json'))
+    return fs.existsSync(path.join(dir, 'paid-attempt.json')) &&
+      !['complete.json', 'replacement/complete.json', 'superseded.json'].some(file => fs.existsSync(path.join(dir, file)))
   })
 }
-function startWorker(db, chain, state) {
+function startWorker(db, chain, state, lookupRequest = requestDetails) {
   const root = process.env.BATCH_DIR || '/data/batches'
   fs.mkdirSync(root, { recursive: true })
   state = new Proxy(state, { set(object, name, value) {
@@ -53,6 +55,7 @@ function startWorker(db, chain, state) {
   const interval = Number(process.env.PROVE_INTERVAL_SECONDS || 43200)
   if (!Number.isSafeInteger(interval) || interval < 30) throw new Error('PROVE_INTERVAL_SECONDS must be >=30')
   async function runHost(out, command, maxActions = process.env.MAX_ACTIONS || 10000) {
+    if (stopping) return 1
     const logfile = fs.openSync(path.join(out, 'host.log'), 'a', 0o600)
     const exit = await new Promise((resolve, reject) => {
       child = spawn(process.env.PROVER_BINARY || '/usr/local/bin/m3tering-prover', [command], {
@@ -69,23 +72,107 @@ function startWorker(db, chain, state) {
     console.log(`Batch ${command} finished with exit ${exit}: ${path.basename(out)}`)
     return exit
   }
+  const has = (out, file) => fs.existsSync(path.join(out, file))
+  const read = (out, file) => JSON.parse(fs.readFileSync(path.join(out, file), 'utf8'))
+  function mark(out, file, value) {
+    const target = path.join(out, file)
+    fs.writeFileSync(target + '.tmp', JSON.stringify(value), { flush: true })
+    fs.renameSync(target + '.tmp', target)
+    syncDirectory(out)
+  }
+  function syncDirectory(out) {
+    const fd = fs.openSync(out, 'r')
+    try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  }
+  async function queueReady() {
+    state.worker = 'checking queue'
+    await prepare(db, chain, Number(process.env.MAX_ACTIONS || 10000))
+    const ready = await db.one("SELECT count(*)::integer AS count FROM m3ter_payloads WHERE NOT is_verified AND queue_status='ready'")
+    return ready.count > 0
+  }
+  async function inspectAttempt(out, requestId) {
+    if (has(out, 'terminal-failure.json')) {
+      const marker = read(out, 'terminal-failure.json')
+      if (marker.requestId !== requestId) throw Error('Failure marker mismatch')
+      return marker.policy
+    }
+    const record = await lookupRequest(requestId)
+    const policy = failurePolicy(record, read(out, 'transition.json').public_values)
+    if (policy !== 'recover') {
+      mark(out, 'terminal-failure.json', { requestId, policy, error: record.error,
+        fulfillment: record.fulfillmentStatus, execution: record.executionStatus,
+        operator: record.fulfiller?.toString('hex'), checkedAt: new Date().toISOString() })
+    }
+    return policy
+  }
+  async function recoverBatch(original) {
+    const replacement = path.join(original, 'replacement')
+    const retryPaid = ['paid-attempt.json', 'request.json', 'proof.bin', 'transaction.json'].some(file => has(replacement, file))
+    const out = retryPaid ? replacement : original
+    if (['proof.bin', 'transaction.json'].some(file => has(out, file))) {
+      state.worker = 'recovering saved proof or transaction'
+      await runHost(out, 'recover')
+      return
+    }
+    if (!has(out, 'request.json')) {
+      state.worker = 'paused: ambiguous paid request in ' + path.relative(root, out)
+      return
+    }
+    const { request_id: requestId } = read(out, 'request.json')
+    const policy = await inspectAttempt(out, requestId)
+    if (policy === 'recover') {
+      state.worker = 'recovering SP1 request ' + requestId
+      await runHost(out, 'recover')
+      return
+    }
+    if (policy !== 'replace' || retryPaid) {
+      state.worker = 'needs review: terminal SP1 request ' + requestId
+      return
+    }
+    const snapshot = await chain.snapshot('finalized')
+    let pending = false
+    for (const [id, actions] of Object.entries(read(original, 'input.json').actions)) {
+      const { nonce } = await snapshot.meter(Number(id))
+      if (actions.some(action => parseInt(action.message.slice(0, 8), 16) > nonce)) pending = true
+    }
+    if (!pending) {
+      mark(original, 'superseded.json', { requestId, block: snapshot.block.hash })
+      state.worker = 'original readings already committed'
+      return
+    }
+    if (!await queueReady()) { state.worker = 'waiting for eligible readings'; return }
+    // A fixed child directory links both attempts and shares the host's exclusive
+    // output lock across restarts. Its paid marker consumes the single retry.
+    fs.mkdirSync(replacement, { recursive: true })
+    state.worker = 'replacing terminal SP1 request ' + requestId
+    syncDirectory(original)
+    let limit = Number(process.env.MAX_ACTIONS || 10000)
+    while (!stopping) {
+      fs.rmSync(path.join(replacement, 'reduce-batch.json'), { force: true })
+      const exit = await runHost(replacement, 'run', limit)
+      if (!exit || stopping) return
+      if (has(replacement, 'paid-attempt.json')) {
+        state.worker = 'replacement needs recovery: ' + path.relative(root, replacement)
+        if (has(replacement, 'request.json') && !has(replacement, 'proof.bin') && !has(replacement, 'transaction.json')) {
+          const id = read(replacement, 'request.json').request_id
+          if (await inspectAttempt(replacement, id) !== 'recover') state.worker = 'needs review: terminal SP1 replacement ' + id
+        }
+        return
+      }
+      if (!has(replacement, 'reduce-batch.json') || limit <= 1) return
+      limit = Math.max(1, Math.floor(limit / 2))
+    }
+  }
   async function tick() {
     if (stopping) return
     try {
       const blocked = unresolved(root)
       if (blocked.length) {
         if (process.env.PROVING_ENABLED !== 'true') { state.worker = 'recovery paused by configuration'; return }
-        const out = path.join(root, blocked[0])
-        if (['request.json','proof.bin','transaction.json'].some(name => fs.existsSync(path.join(out,name)))) {
-          state.worker = 'recovering paid batch'
-          await runHost(out,'recover')
-        } else { state.worker = 'paused: ambiguous paid request'; console.warn('Inspect SP1 request history before retrying:', blocked[0]) }
+        await recoverBatch(path.join(root, blocked[0]))
         return
       }
-      state.worker = 'checking queue'
-      await prepare(db, chain, Number(process.env.MAX_ACTIONS || 10000))
-      const ready = await db.one("SELECT count(*)::integer AS count FROM m3ter_payloads WHERE NOT is_verified AND queue_status='ready'")
-      if (!ready.count) { state.worker = 'idle'; return }
+      if (!await queueReady()) { state.worker = 'idle'; return }
       if (process.env.PROVING_ENABLED !== 'true') { state.worker = 'paused by configuration'; return }
       let maxActions = Number(process.env.MAX_ACTIONS || 10000)
       // Halve only after a local cycle/PGU admission failure, before any purchase.
@@ -94,6 +181,10 @@ function startWorker(db, chain, state) {
         fs.mkdirSync(out)
         state.worker = 'proving'
         const exit = await runHost(out, 'run', maxActions)
+        if (exit && !stopping && has(out, 'request.json') && !has(out, 'proof.bin') && !has(out, 'transaction.json')) {
+          await recoverBatch(out)
+          break
+        }
         if (exit === 0 || maxActions <= 1 || fs.existsSync(path.join(out,'paid-attempt.json')) || !fs.existsSync(path.join(out,'reduce-batch.json'))) break
         maxActions = Math.max(1, Math.floor(maxActions / 2))
         console.log(`Reducing local execution batch to ${maxActions} actions before any proof purchase`)
