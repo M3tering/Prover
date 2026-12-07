@@ -58,3 +58,29 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
     assert.equal(stored.size,1)
   } finally {server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
 })
+
+test('disabling HTTPS action intake keeps health available and skips parsing and ingestion', async () => {
+  let calls = 0
+  const app = createApp(() => { calls++ }, async () => ({status:'ok',https:'disabled'}), false)
+  const server = app.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const base = 'http://127.0.0.1:' + server.address().port
+  try {
+    assert.deepEqual(await (await fetch(base + '/health')).json(), {status:'ok',https:'disabled'})
+    const response = await fetch(base + '/batch-payloads', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{'})
+    assert.equal(response.status, 404)
+    assert.equal(calls, 0)
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }
+})
+
+test('transport switches independently gate configured paths and preserve existing defaults', () => {
+  const { actionTransports } = require('../ingestion/transports')
+  const destinations = { STREAM_ID:'test-stream', WAKU_REST_URL:'http://waku-edge:8645' }
+  assert.deepEqual(actionTransports({}), {https:true, streamr:false, waku:false})
+  assert.deepEqual(actionTransports(destinations), {https:true, streamr:true, waku:true})
+  for (const https of [true,false]) for (const streamr of [true,false]) for (const waku of [true,false]) {
+    assert.deepEqual(actionTransports({...destinations, ACTION_HTTPS_ENABLED:String(https),
+      ACTION_STREAMR_ENABLED:String(streamr), ACTION_WAKU_ENABLED:String(waku)}), {https,streamr,waku})
+  }
+  assert.throws(() => actionTransports({ACTION_WAKU_ENABLED:'flase'}), /ACTION_WAKU_ENABLED/)
+})

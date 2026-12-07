@@ -43,6 +43,18 @@ curl -fsS http://127.0.0.1:19000/health
 
 Setup saves credentials in a private `.env`. Paid operation needs ETH on the configured chain for commits and PROVE credits on SP1 for proof requests. The worker checks for eligible readings every 12 hours by default, measured from the end of each run. After a restart it honors the configured interval from the last completed batch. Unresolved paid attempts resume immediately. Set the interval and spending limits in `.env` and apply changes with `./node start`. The [configuration example](.env.example) lists the available settings. The Ethereum RPC must support block-hash-pinned calls and gas estimation with state overrides.
 
+### Configure action intake
+
+Set each action path independently in the node's `.env` and recreate the service after editing it. Each switch defaults to `true` when omitted. Set it to `false` to keep the destination or credentials saved while turning that path off.
+
+```dotenv
+ACTION_HTTPS_ENABLED=true
+ACTION_STREAMR_ENABLED=true
+ACTION_WAKU_ENABLED=false
+```
+
+On the prover, disabling HTTPS removes the `POST /batch-payloads` route (HTTP 404). The API keeps serving `GET /health`, which reports the state of all three paths. Streamr additionally needs `STREAM_ID`, and Waku needs `WAKU_REST_URL`. Existing queued readings remain available to the worker with any combination of switches, including all three off. To apply changes to this service, run `docker compose up -d --no-deps api`.
+
 ### Send a reading
 
 The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first submission. Send a JSON object with a numeric `m3ter_id` and a hex string named `message`. To construct that string, encode the nonce and mWh as two unsigned, four-byte big-endian integers, sign those eight raw bytes, and append the 64-byte signature. For nonce 1 and 600 mWh the signed bytes are `0000000100000258`.

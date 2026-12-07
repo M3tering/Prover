@@ -1,6 +1,7 @@
 'use strict'
 require('dotenv').config({ quiet: true })
 const { defaultTopic, receiveWaku } = require('./ingestion/waku')
+const { actionTransports } = require('./ingestion/transports')
 const { createApp } = require('./ingestion/http')
 const pgp = require('pg-promise')()
 const { Chain, ingest } = require('./validation')
@@ -10,6 +11,7 @@ async function main() {
   for (const key of ['DATABASE_URL', 'RPC_URL', 'ROLLUP_ADDRESS', 'CHAIN_ID']) {
     if (!process.env[key]) throw new Error(`Set ${key}`)
   }
+  const transports = actionTransports()
   const db = pgp(process.env.DATABASE_URL)
   // A dedicated connection keeps the migration advisory lock on the same session.
   await db.task(async connection => new MigrationManager(connection, require('path').join(__dirname, 'db/migrations')).runMigrations())
@@ -24,7 +26,11 @@ async function main() {
   const active = new Set()
   const shutdown = new AbortController()
   let subscription, streamr, server
-  const state = { streamr: process.env.STREAM_ID ? 'connecting' : 'disabled', waku: process.env.WAKU_REST_URL ? 'connecting' : 'disabled' }
+  const state = {
+    https: transports.https ? 'enabled' : 'disabled',
+    streamr: transports.streamr ? 'connecting' : 'disabled',
+    waku: transports.waku ? 'connecting' : 'disabled'
+  }
   async function accept(items, source) {
     if (active.has(source)) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
     active.add(source)
@@ -34,15 +40,15 @@ async function main() {
   const app = createApp(accept, async () => {
     await db.one('SELECT 1 AS ok')
     return { status: 'ok', chainId: identity[0], rollup: identity[1], ...state }
-  })
-  server = app.listen(Number(process.env.PORT || 3000), process.env.BIND_ADDRESS || '0.0.0.0', () => console.log('HTTP ingestion listening'))
+  }, transports.https)
+  server = app.listen(Number(process.env.PORT || 3000), process.env.BIND_ADDRESS || '0.0.0.0', () => console.log('Prover API listening'))
   // The proving worker runs in a separate container without a public listener.
-  if (process.env.STREAM_ID) {
+  if (transports.streamr) {
     const { StreamrClient } = require('@streamr/sdk')
     streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
     subscription = require('./ingestion/streamr').receiveStream(streamr, process.env.STREAM_ID, accept, state, shutdown.signal)
   }
-  const waku = process.env.WAKU_REST_URL && receiveWaku(process.env.WAKU_REST_URL,
+  const waku = transports.waku && receiveWaku(process.env.WAKU_REST_URL,
     process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)
   const stop = async () => {
     shutdown.abort()
