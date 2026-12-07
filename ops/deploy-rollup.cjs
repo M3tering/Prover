@@ -1,7 +1,7 @@
 // Authorized Sepolia deployment helper. Never prints keys or RPC URLs.
 const fs = require('fs'), path = require('path')
-const { JsonRpcProvider, Wallet, ContractFactory, Contract, getCreateAddress } = require('../streamr-client/node_modules/ethers')
-const dotenv = require('../streamr-client/node_modules/dotenv')
+const { JsonRpcProvider, Wallet, ContractFactory, Contract, getCreateAddress } = require('../services/node_modules/ethers')
+const dotenv = require('../services/node_modules/dotenv')
 async function main() {
   const env = dotenv.parse(fs.readFileSync(process.env.DEPLOY_ENV || '.env'))
   const provider = new JsonRpcProvider(env.RPC_URL), signer = new Wallet(env.PRIVATE_KEY, provider)

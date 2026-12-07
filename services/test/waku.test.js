@@ -3,7 +3,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const { once } = require('node:events')
-const { defaultTopic, decodeBatch, receiveWaku } = require('../waku')
+const { defaultTopic, decodeBatch, receiveWaku } = require('../ingestion/waku')
 const { decode } = require('../validation')
 
 function envelope(id, count) {

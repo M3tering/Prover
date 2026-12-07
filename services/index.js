@@ -1,7 +1,7 @@
 'use strict'
 require('dotenv').config({ quiet: true })
-const { defaultTopic, receiveWaku } = require('./waku')
-const { createApp } = require('./http')
+const { defaultTopic, receiveWaku } = require('./ingestion/waku')
+const { createApp } = require('./ingestion/http')
 const pgp = require('pg-promise')()
 const { Chain, ingest } = require('./validation')
 const MigrationManager = require('./db/migration-manager')
@@ -40,7 +40,7 @@ async function main() {
   if (process.env.STREAM_ID) {
     const { StreamrClient } = require('@streamr/sdk')
     streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
-    subscription = require('./streamr').receiveStream(streamr, process.env.STREAM_ID, accept, state, shutdown.signal)
+    subscription = require('./ingestion/streamr').receiveStream(streamr, process.env.STREAM_ID, accept, state, shutdown.signal)
   }
   const waku = process.env.WAKU_REST_URL && receiveWaku(process.env.WAKU_REST_URL,
     process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)

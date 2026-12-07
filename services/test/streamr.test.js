@@ -1,7 +1,7 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { receiveStream } = require('../streamr')
+const { receiveStream } = require('../ingestion/streamr')
 
 test('a transient failure retries the same Streamr message before the next and an ended subscription reopens', async () => {
   const abort = new AbortController()

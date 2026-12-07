@@ -1,7 +1,7 @@
 const test = require('node:test'), assert = require('node:assert/strict')
 const { ed25519 } = require('@noble/curves/ed25519')
 const { once } = require('node:events')
-const { createApp } = require('../http')
+const { createApp } = require('../ingestion/http')
 const { ingest } = require('../validation')
 
 test('HTTP acknowledges and filters individual payloads while retaining transport and outage errors', async () => {

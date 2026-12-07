@@ -2,7 +2,7 @@
 require('dotenv').config({ quiet: true })
 const pgp = require('pg-promise')()
 const { Chain } = require('./validation')
-const { startWorker } = require('./worker')
+const { startWorker } = require('./proving/scheduler')
 async function main() {
   const db = pgp(process.env.DATABASE_URL)
   const identity = await db.one('SELECT chain_id,rollup FROM node_identity WHERE singleton')

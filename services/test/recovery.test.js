@@ -5,8 +5,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
-const { startWorker, unresolved, firstCheckAt } = require('../worker')
-const { failurePolicy } = require('../sp1-recovery')
+const { startWorker, unresolved, firstCheckAt } = require('../proving/scheduler')
+const { failurePolicy } = require('../proving/sp1-recovery')
 
 const publicValues = '0x' + 'ab'.repeat(32)
 const failed = { fulfillmentStatus: 4, executionStatus: 2, error: 6,

@@ -1,7 +1,7 @@
 {
-  "name": "streamr-client",
+  "name": "@m3tering/prover-services",
   "version": "0.0.1",
-  "description": "streamr client to subscribe to m3ter stream",
+  "description": "Signed meter reading ingestion and proof scheduling for the M3tering Prover",
   "main": "index.js",
   "scripts": {
     "start": "node ./index.js",

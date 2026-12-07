@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { firstCheckAt } = require('../worker')
+const { firstCheckAt } = require('../proving/scheduler')
 
 test('a restart respects the configured interval and prioritizes outstanding paid work', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prover-schedule-'))

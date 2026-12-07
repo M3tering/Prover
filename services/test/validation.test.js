@@ -2,7 +2,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { ed25519 } = require('@noble/curves/ed25519')
 const { decode, authenticate, ingest } = require('../validation')
-const { prepare, unresolved } = require('../worker')
+const { prepare, unresolved } = require('../proving/scheduler')
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path')
 const secret = new Uint8Array(32).fill(42), key = Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
 function signed(id, nonce, energy = 600) {
@@ -49,7 +49,7 @@ test('paid-attempt marker blocks fresh proving across restart until completion',
 })
 module.exports={signed,key}
 test('scheduler reduces only unpaid local-admission failures and stops once a paid marker exists', async () => {
-  const { startWorker } = require('../worker')
+  const { startWorker } = require('../proving/scheduler')
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'scheduler-test-'))
   const binary=path.join(root,'fake-host')
   fs.writeFileSync(binary,`#!/usr/bin/env node

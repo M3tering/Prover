@@ -24,11 +24,11 @@ cargo test --locked -p m3tering-protocol
 | If you want to change… | Start here |
 | --- | --- |
 | How readings become balances | [Accounting rules and unit tests](lib/src/accounting.rs), then [the batch transition](lib/src/transition.rs) |
-| The HTTP API, Streamr subscriber, or queue | [Ingestion service](streamr-client/index.js) and [input validation](streamr-client/validation.js) |
-| When readings are proved or retried | [Scheduled worker](streamr-client/worker.js) |
+| How readings reach the queue | [API startup](services/index.js), [HTTP](services/ingestion/http.js), [Streamr](services/ingestion/streamr.js), [Waku](services/ingestion/waku.js), and [shared validation](services/validation.js) |
+| When readings are proved or retried | [Worker startup](services/worker-main.js), [proof scheduler](services/proving/scheduler.js), and [SP1 recovery](services/proving/sp1-recovery.js) |
 | How a proof is generated and submitted | [SP1 guest](program/src/main.rs), the program whose execution is proved, and [Rust host](host/src/main.rs), which reads Ethereum state and submits the result |
 
-For API or worker changes, use Node.js 24 and run `npm ci --prefix streamr-client`, then `npm test --prefix streamr-client`. To include the PostgreSQL integration test, point `TEST_DATABASE_URL` at a disposable database: the test clears its queue table. For changes to the guest or contract encoding, [protocol CI](.github/workflows/test.yml) shows how to rebuild the guest and verify it against the checked-in fixtures.
+For API or worker changes, use Node.js 24 and run `npm ci --prefix services`, then `npm test --prefix services`. To include the PostgreSQL integration test, point `TEST_DATABASE_URL` at a disposable database: the test clears its queue table. For changes to the guest or contract encoding, [protocol CI](.github/workflows/test.yml) shows how to rebuild the guest and verify it against the checked-in fixtures.
 
 ## Run a node
 
@@ -62,13 +62,13 @@ The endpoint also accepts an array. A `202` response reports how many entries we
 
 Use `./node gaps` to see which readings are pending and whether any nonces are missing. Use `./node logs worker` to follow a batch. The worker resumes saved proof requests after interruptions. If SP1 confirms that execution succeeded but proving failed, the worker can buy one replacement after rechecking the readings. If recovery needs operator review, `./node status` identifies the attempt. Back up PostgreSQL with `./node backup` and preserve the Docker `proofs` volume alongside it.
 
+The Streamr subscriber processes one message at a time. A transient validation-service failure gets two short retries before the subscriber advances. The next publisher rebroadcast covers longer outages.
+
 ## Read the on-chain state
 
 The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The low 40 bits hold cumulative Wh and the high 24 bits hold the nonce.
 
 Each commit supplies the changed words in ascending slot order. Each record contains a four-byte slot number followed by its full 32-byte replacement, both big-endian. The proof binds the chain, Rollup address, old and new words, and keys used for the update. A successful commit emits the same records in `StateCommitted(bytes updates)`. The [encoding fixture](fixtures/encoding.json) gives a worked input for testing decoders.
-
-The Streamr subscriber processes one message at a time. A transient validation-service failure gets two short retries before the subscriber advances. The next publisher rebroadcast covers longer outages.
 
 ## Optional Waku ingestion
 

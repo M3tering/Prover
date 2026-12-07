@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { requestDetails, failurePolicy } = require('./sp1-recovery')
-const { authenticate } = require('./validation')
+const { authenticate } = require('../validation')
 
 // Refresh eligibility against one confirmed chain snapshot. A missing nonce waits;
 // it cannot stall unrelated meters. Recheck invalidated signatures after rotation.

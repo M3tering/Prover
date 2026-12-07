@@ -1,6 +1,6 @@
 'use strict'
 const { setTimeout: sleep } = require('node:timers/promises')
-const { InvalidPayload } = require('./validation')
+const { InvalidPayload } = require('../validation')
 
 async function receiveStream(client, id, accept, state, signal, delay = sleep) {
   while (!signal.aborted) {
