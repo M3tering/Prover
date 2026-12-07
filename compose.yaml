@@ -49,6 +49,8 @@ services:
       <<: *environment
       STREAM_ID: ${STREAM_ID:-}
       STREAMR_PRIVATE_KEY: ${STREAMR_PRIVATE_KEY:-}
+      WAKU_REST_URL: ${WAKU_REST_URL:-}
+      WAKU_CONTENT_TOPIC: ${WAKU_CONTENT_TOPIC:-/m3tering/1/actions/raw}
       MAX_BATCH_ACTIONS: ${MAX_BATCH_ACTIONS:-1000}
     depends_on:
       db: {condition: service_healthy}

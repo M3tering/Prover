@@ -67,3 +67,13 @@ Use `./node gaps` to see which readings are pending and whether any nonces are m
 The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The low 40 bits hold cumulative Wh and the high 24 bits hold the nonce.
 
 Each commit supplies the changed words in ascending slot order. Each record contains a four-byte slot number followed by its full 32-byte replacement, both big-endian. The proof binds the chain, Rollup address, old and new words, and keys used for the update. A successful commit emits the same records in `StateCommitted(bytes updates)`. The [encoding fixture](fixtures/encoding.json) gives a worked input for testing decoders.
+
+## Optional Waku ingestion
+
+Each prover may run its own Logos Delivery v0.41.1 Edge client and use public Filter peers. Configure the API's `WAKU_REST_URL` to reach that client's private REST endpoint from the API container. A Docker container's loopback refers to that container. A client on the same private Docker network can be reached by its service name. Use one reader per client because the received-event endpoint drains its cache.
+
+```sh
+logosdeliverynode --entry-layer=messaging --mode=Edge --preset=twn --reliability=false --rest=true --rest-address=127.0.0.1 --rest-port=8645
+```
+
+The example binds REST for a client running alongside the API in the same network namespace. Set `WAKU_CONTENT_TOPIC` consistently for the deployment (default `/m3tering/1/actions/raw`). Each message contains an eight-byte big-endian meter ID followed by up to 100 signed 72-byte actions for that meter. The API applies its normal signature, nonce, and uniqueness checks, including on rebroadcast. It reports its Waku state in `/health` and retries local edge failures independently of HTTPS and Streamr. A configured topic requires available Filter service peers. Publishers retain and resend pending actions until the finalized Rollup nonce advances. [Logos Delivery release](https://github.com/logos-messaging/logos-delivery/releases/tag/v0.41.1)

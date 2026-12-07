@@ -1,5 +1,6 @@
 'use strict'
 require('dotenv').config({ quiet: true })
+const { defaultTopic, receiveWaku } = require('./waku')
 const { createApp } = require('./http')
 const pgp = require('pg-promise')()
 const { Chain, InvalidPayload, ingest } = require('./validation')
@@ -18,13 +19,17 @@ async function main() {
   if (bound.chain_id !== identity[0] || bound.rollup !== identity[1]) throw new Error('Database belongs to another chain/Rollup; use a new volume')
   const chain = new Chain(process.env.RPC_URL, process.env.ROLLUP_ADDRESS, process.env.CHAIN_ID)
   await chain.snapshot()
-  let active = false, subscription, streamr, server
-  const state = { streamr: process.env.STREAM_ID ? 'connecting' : 'disabled' }
+  const max = Number(process.env.MAX_BATCH_ACTIONS || 1000)
+  if (!Number.isSafeInteger(max) || max < 1) throw new Error('MAX_BATCH_ACTIONS must be a positive integer')
+  const active = new Set()
+  const shutdown = new AbortController()
+  let subscription, streamr, server
+  const state = { streamr: process.env.STREAM_ID ? 'connecting' : 'disabled', waku: process.env.WAKU_REST_URL ? 'connecting' : 'disabled' }
   async function accept(items, source) {
-    if (active) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
-    active = true
-    try { return await ingest(db, chain, items, source, Number(process.env.MAX_BATCH_ACTIONS || 1000)) }
-    finally { active = false }
+    if (active.has(source)) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
+    active.add(source)
+    try { return await ingest(db, chain, items, source, max) }
+    finally { active.delete(source) }
   }
   const app = createApp(accept, async () => {
     await db.one('SELECT 1 AS ok')
@@ -49,7 +54,11 @@ async function main() {
       }
     })()
   }
+  const waku = process.env.WAKU_REST_URL && receiveWaku(process.env.WAKU_REST_URL,
+    process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)
   const stop = async () => {
+    shutdown.abort()
+    await waku
     console.log('Stopping node')
     server.close()
     if (streamr) await streamr.destroy()
