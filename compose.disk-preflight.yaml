@@ -3,10 +3,18 @@
 services:
   init-data:
     volumes:
-      - preflight-shm:/preflight-shm
+      - type: volume
+        source: preflight-shm
+        target: /preflight-shm
+        volume:
+          nocopy: true
     command: [sh, -c, 'mkdir -p /data/batches /data/cache && chown -R 1000:1000 /data && chown 1000:1000 /preflight-shm && chmod 700 /preflight-shm']
   worker:
     volumes:
-      - preflight-shm:/dev/shm
+      - type: volume
+        source: preflight-shm
+        target: /dev/shm
+        volume:
+          nocopy: true
 volumes:
   preflight-shm:
