@@ -5,7 +5,7 @@ The M3tering Prover lets Ethereum contracts read how much energy a meter has rec
 ## Follow a reading
 
 1. **The meter signs.** Its owner registers an Ed25519 public key on the Rollup. Each reading contains the energy measured since the preceding reading, in milliwatt-hours (mWh), and a sequence number called a *nonce*. A new meter starts at nonce 1.
-2. **The API queues it.** Readings arrive over HTTP or Streamr. The API checks the signature against the meter's registered key and stores the reading in PostgreSQL. If readings 1 and 3 arrive together, the worker can include 1 immediately. Reading 3 waits for 2. Sending an identical reading twice cannot increase the meter's balance twice.
+2. **The API queues it.** Readings arrive over HTTP, Streamr or optional Waku. The API checks the signature against the meter's registered key and stores the reading in PostgreSQL. If readings 1 and 3 arrive together, the worker can include 1 immediately. Reading 3 waits for 2. Sending an identical reading twice cannot increase the meter's balance twice.
 3. **The worker proves a batch.** The worker reads the current meter state from Ethereum and selects consecutive readings that fit its proving and transaction budgets. It runs the accounting program locally, then asks the SP1 prover network to produce a proof of that computation.
 4. **The Rollup records the result.** The worker submits the proof and updated storage words to Ethereum. The Rollup checks the proof against its current state and signing keys. After a successful commit, other contracts can read each meter's cumulative watt-hours (Wh) and latest nonce.
 
@@ -67,6 +67,8 @@ Use `./node gaps` to see which readings are pending and whether any nonces are m
 The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The low 40 bits hold cumulative Wh and the high 24 bits hold the nonce.
 
 Each commit supplies the changed words in ascending slot order. Each record contains a four-byte slot number followed by its full 32-byte replacement, both big-endian. The proof binds the chain, Rollup address, old and new words, and keys used for the update. A successful commit emits the same records in `StateCommitted(bytes updates)`. The [encoding fixture](fixtures/encoding.json) gives a worked input for testing decoders.
+
+The Streamr subscriber processes one message at a time. A transient validation-service failure gets two short retries before the subscriber advances. The next publisher rebroadcast covers longer outages.
 
 ## Optional Waku ingestion
 

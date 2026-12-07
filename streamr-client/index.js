@@ -3,7 +3,7 @@ require('dotenv').config({ quiet: true })
 const { defaultTopic, receiveWaku } = require('./waku')
 const { createApp } = require('./http')
 const pgp = require('pg-promise')()
-const { Chain, InvalidPayload, ingest } = require('./validation')
+const { Chain, ingest } = require('./validation')
 const MigrationManager = require('./db/migration-manager')
 
 async function main() {
@@ -40,19 +40,7 @@ async function main() {
   if (process.env.STREAM_ID) {
     const { StreamrClient } = require('@streamr/sdk')
     streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
-    // HTTP and the scheduler remain available while Streamr reconnects.
-    ;(async () => {
-      while (!subscription) {
-        try {
-          subscription = await streamr.subscribe(process.env.STREAM_ID, async data => {
-            try { const result = await accept(data, 'streamr'); console.log(`Streamr accepted ${result.accepted}, duplicates ${result.duplicates}, discarded ${result.discarded}`) }
-            catch (error) { console.warn('Streamr batch not queued:', error instanceof InvalidPayload ? error.message : 'temporarily unavailable') }
-          })
-          state.streamr = 'subscribed'
-          subscription.on('error', () => { state.streamr = 'error'; console.warn('Streamr subscription error') })
-        } catch { state.streamr = 'retrying'; await new Promise(resolve => setTimeout(resolve, 30000)) }
-      }
-    })()
+    subscription = require('./streamr').receiveStream(streamr, process.env.STREAM_ID, accept, state, shutdown.signal)
   }
   const waku = process.env.WAKU_REST_URL && receiveWaku(process.env.WAKU_REST_URL,
     process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)
@@ -62,6 +50,7 @@ async function main() {
     console.log('Stopping node')
     server.close()
     if (streamr) await streamr.destroy()
+    await subscription
     pgp.end()
     process.exit(0)
   }
