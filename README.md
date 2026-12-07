@@ -41,7 +41,7 @@ From the repository root, use Docker with Compose. Setup asks for a Sepolia RPC 
 curl -fsS http://127.0.0.1:19000/health
 ```
 
-Setup saves credentials in a private `.env`. Paid operation needs ETH on the configured chain for commits and PROVE credits on SP1 for proof requests. The worker checks for eligible readings on startup and, by default, 12 hours after each run finishes. Set the interval and spending limits in `.env` and apply changes with `./node start`. The [configuration example](.env.example) lists the available settings. The Ethereum RPC must support block-hash-pinned calls and gas estimation with state overrides.
+Setup saves credentials in a private `.env`. Paid operation needs ETH on the configured chain for commits and PROVE credits on SP1 for proof requests. The worker checks for eligible readings every 12 hours by default, measured from the end of each run. After a restart it honors the configured interval from the last completed batch. Unresolved paid attempts resume immediately. Set the interval and spending limits in `.env` and apply changes with `./node start`. The [configuration example](.env.example) lists the available settings. The Ethereum RPC must support block-hash-pinned calls and gas estimation with state overrides.
 
 ### Send a reading
 

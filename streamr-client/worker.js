@@ -41,6 +41,18 @@ function unresolved(root) {
       !['complete.json', 'replacement/complete.json', 'superseded.json'].some(file => fs.existsSync(path.join(dir, file)))
   })
 }
+// Keep the interval from the latest confirmed batch when a worker is restarted.
+function firstCheckAt(root, interval, now = Date.now()) {
+  if (unresolved(root).length) return now
+  let latest = 0
+  for (const batch of fs.readdirSync(root)) {
+    for (const file of ['complete.json', 'replacement/complete.json']) {
+      const completed = fs.statSync(path.join(root, batch, file), { throwIfNoEntry: false })
+      if (completed) latest = Math.max(latest, completed.mtimeMs)
+    }
+  }
+  return latest ? Math.max(now, latest + interval * 1000) : now
+}
 function startWorker(db, chain, state, lookupRequest = requestDetails) {
   const root = process.env.BATCH_DIR || '/data/batches'
   fs.mkdirSync(root, { recursive: true })
@@ -192,8 +204,10 @@ function startWorker(db, chain, state, lookupRequest = requestDetails) {
     } catch { state.worker = 'retrying after error'; console.warn('Worker check failed; retrying at next interval') }
     finally { if (!stopping) timer = setTimeout(() => { activeTask = tick() }, interval * 1000) }
   }
-  // Always wait until startup initialization completes.
-  timer = setTimeout(() => { activeTask = tick() }, 1000)
+  const first = firstCheckAt(root, interval)
+  const delay = Math.max(1000, first - Date.now())
+  if (delay > 1000) state.worker = 'scheduled for ' + new Date(first).toISOString()
+  timer = setTimeout(() => { activeTask = tick() }, delay)
   return { async stop() { stopping = true; clearTimeout(timer); if (child) child.kill('SIGTERM'); await activeTask } }
 }
-module.exports = { prepare, unresolved, startWorker }
+module.exports = { prepare, unresolved, startWorker, firstCheckAt }
