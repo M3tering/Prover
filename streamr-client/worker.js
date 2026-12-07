@@ -39,6 +39,16 @@ function unresolved(root) {
     return fs.existsSync(path.join(dir, 'paid-attempt.json')) && !fs.existsSync(path.join(dir, 'complete.json'))
   })
 }
+function firstCheckAt(root, interval, now = Date.now()) {
+  if (unresolved(root).length) return now
+  let next = now
+  for (const batch of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!batch.isDirectory()) continue
+    const completed = fs.statSync(path.join(root, batch.name, 'complete.json'), { throwIfNoEntry: false })
+    if (completed) next = Math.max(next, completed.mtimeMs + interval * 1000)
+  }
+  return next
+}
 function startWorker(db, chain, state) {
   const root = process.env.BATCH_DIR || '/data/batches'
   fs.mkdirSync(root, { recursive: true })
@@ -101,8 +111,10 @@ function startWorker(db, chain, state) {
     } catch { state.worker = 'retrying after error'; console.warn('Worker check failed; retrying at next interval') }
     finally { if (!stopping) timer = setTimeout(() => { activeTask = tick() }, interval * 1000) }
   }
-  // Always wait until startup initialization completes.
-  timer = setTimeout(() => { activeTask = tick() }, 1000)
+  const first = firstCheckAt(root, interval)
+  const delay = Math.max(1000, first - Date.now())
+  if (delay > 1000) state.worker = 'scheduled for ' + new Date(first).toISOString()
+  timer = setTimeout(() => { activeTask = tick() }, delay)
   return { async stop() { stopping = true; clearTimeout(timer); if (child) child.kill('SIGTERM'); await activeTask } }
 }
-module.exports = { prepare, unresolved, startWorker }
+module.exports = { prepare, unresolved, startWorker, firstCheckAt }
