@@ -1,7 +1,7 @@
 'use strict'
 const express = require('express')
 
-function createApp(accept, health, httpsEnabled = true) {
+function createApp(accept, health, httpsEnabled = false) {
   const app = express()
   app.disable('x-powered-by')
   app.get('/health', async (_req, res) => {

@@ -32,28 +32,28 @@ For API or worker changes, use Node.js 24 and run `npm ci --prefix services`, th
 
 ## Run a node
 
-From the repository root, use Docker with Compose. Setup asks for a Sepolia RPC URL, a deployed Rollup address, wallet credentials, and an optional Streamr stream. Choose **no** when asked to enable paid proving if you only want to receive and inspect readings.
+From the repository root, use Docker with Compose. Setup asks for a Sepolia RPC URL, a deployed Rollup address, wallet credentials, and the optional action intake settings. Choose **no** when asked to enable paid proving if you only want to receive and inspect readings.
 
 ```sh
 ./node setup
 ./node start
 ./node status
-curl -fsS http://127.0.0.1:19000/health
+docker compose exec -T api node -e 'fetch("http://127.0.0.1:3000/health").then(r => r.json()).then(console.log)'
 ```
 
 Setup saves credentials in a private `.env`. Paid operation needs ETH on the configured chain for commits and PROVE credits on SP1 for proof requests. The worker checks for eligible readings every 12 hours by default, measured from the end of each run. After a restart it honors the configured interval from the last completed batch. Unresolved paid attempts resume immediately. Set the interval and spending limits in `.env` and apply changes with `./node start`. The [configuration example](.env.example) lists the available settings. The Ethereum RPC must support block-hash-pinned calls and gas estimation with state overrides.
 
 ### Configure action intake
 
-Set each action path independently in the node's `.env` and recreate the service after editing it. Each switch defaults to `true` when omitted. Set it to `false` to keep the destination or credentials saved while turning that path off.
+Configure only the paths this prover should receive from. An unset or blank value turns its path off. Apply changes with `docker compose up -d --no-deps api`.
 
-```dotenv
-ACTION_HTTPS_ENABLED=true
-ACTION_STREAMR_ENABLED=true
-ACTION_WAKU_ENABLED=false
-```
+| Receive using | Set in the prover's `.env` |
+| --- | --- |
+| Direct HTTPS | `HTTP_PORT` (host port, e.g. `19000`, behind your TLS proxy). When running directly with npm, set `PORT` instead. |
+| Streamr | `STREAM_ID` (the publisher's stream ID) |
+| Waku | `WAKU_REST_URL` (your Edge client's private REST endpoint) |
 
-On the prover, disabling HTTPS removes the `POST /batch-payloads` route (HTTP 404). The API keeps serving `GET /health`, which reports the state of all three paths. Streamr additionally needs `STREAM_ID`, and Waku needs `WAKU_REST_URL`. Existing queued readings remain available to the worker with any combination of switches, including all three off. To apply changes to this service, run `docker compose up -d --no-deps api`.
+For a gossip-only prover, leave `HTTP_PORT` blank. The API omits `POST /batch-payloads` and binds its health listener to loopback inside the container. Run the health command above to see which paths are active. An empty stream ID or Waku URL skips the respective network client, even if credentials or a content topic are present. With all three paths off, the worker can still process previously queued readings.
 
 ### Send a reading
 
@@ -63,7 +63,7 @@ The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first
 {"m3ter_id": 7, "message": "0000000100000258<replace with 128 hex characters of signature>"}
 ```
 
-Save the signed object as `reading.json` and post it to the local node:
+With `HTTP_PORT=19000`, save the signed object as `reading.json` and post it to the local node:
 
 ```sh
 curl -sS -H 'Content-Type: application/json' --data-binary @reading.json \

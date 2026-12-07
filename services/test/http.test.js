@@ -30,7 +30,7 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
   const app=createApp((body,source)=>{
     if(busy){const e=Error('ingestion busy; retry');e.status=429;throw e}
     return ingest(db,chain,body,source)
-  },async()=>({status:'ok'}))
+  },async()=>({status:'ok'}),true)
   const server=app.listen(0,'127.0.0.1');await once(server,'listening')
   async function post(body,raw=false) {
     const response=await fetch(`http://127.0.0.1:${server.address().port}/batch-payloads`,{
@@ -61,7 +61,7 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
 
 test('disabling HTTPS action intake keeps health available and skips parsing and ingestion', async () => {
   let calls = 0
-  const app = createApp(() => { calls++ }, async () => ({status:'ok',https:'disabled'}), false)
+  const app = createApp(() => { calls++ }, async () => ({status:'ok',https:'disabled'}))
   const server = app.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const base = 'http://127.0.0.1:' + server.address().port
@@ -73,14 +73,12 @@ test('disabling HTTPS action intake keeps health available and skips parsing and
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }
 })
 
-test('transport switches independently gate configured paths and preserve existing defaults', () => {
+test('only nonempty transport settings enable an action path', () => {
   const { actionTransports } = require('../ingestion/transports')
-  const destinations = { STREAM_ID:'test-stream', WAKU_REST_URL:'http://waku-edge:8645' }
-  assert.deepEqual(actionTransports({}), {https:true, streamr:false, waku:false})
-  assert.deepEqual(actionTransports(destinations), {https:true, streamr:true, waku:true})
-  for (const https of [true,false]) for (const streamr of [true,false]) for (const waku of [true,false]) {
-    assert.deepEqual(actionTransports({...destinations, ACTION_HTTPS_ENABLED:String(https),
-      ACTION_STREAMR_ENABLED:String(streamr), ACTION_WAKU_ENABLED:String(waku)}), {https,streamr,waku})
+  const off = {port:'', streamId:'', wakuUrl:''}
+  assert.deepEqual(actionTransports({}), off)
+  assert.deepEqual(actionTransports({PORT:' ', STREAM_ID:'', WAKU_REST_URL:'  '}), off)
+  for (const port of ['', '8080']) for (const streamId of ['', 'stream']) for (const wakuUrl of ['', 'http://edge']) {
+    assert.deepEqual(actionTransports({PORT:port, STREAM_ID:streamId, WAKU_REST_URL:wakuUrl}), {port,streamId,wakuUrl})
   }
-  assert.throws(() => actionTransports({ACTION_WAKU_ENABLED:'flase'}), /ACTION_WAKU_ENABLED/)
 })

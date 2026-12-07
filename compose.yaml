@@ -44,12 +44,11 @@ services:
     mem_limit: ${API_MEMORY:-512m}
     image: ${API_IMAGE:-ghcr.io/m3tering/prover:propter-polar-bear-api}
     build: {context: ., target: api}
-    ports: ['127.0.0.1:${HTTP_PORT:-19000}:3000']
+    # Without a configured host port, only the internal loopback health listener runs.
+    ports: ['127.0.0.1:${HTTP_PORT:-0}:3000']
     environment:
       <<: *environment
-      ACTION_HTTPS_ENABLED: ${ACTION_HTTPS_ENABLED:-true}
-      ACTION_STREAMR_ENABLED: ${ACTION_STREAMR_ENABLED:-true}
-      ACTION_WAKU_ENABLED: ${ACTION_WAKU_ENABLED:-true}
+      PORT: "${HTTP_PORT:+3000}"
       STREAM_ID: ${STREAM_ID:-}
       STREAMR_PRIVATE_KEY: ${STREAMR_PRIVATE_KEY:-}
       WAKU_REST_URL: ${WAKU_REST_URL:-}

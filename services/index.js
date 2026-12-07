@@ -27,9 +27,9 @@ async function main() {
   const shutdown = new AbortController()
   let subscription, streamr, server
   const state = {
-    https: transports.https ? 'enabled' : 'disabled',
-    streamr: transports.streamr ? 'connecting' : 'disabled',
-    waku: transports.waku ? 'connecting' : 'disabled'
+    https: transports.port ? 'enabled' : 'disabled',
+    streamr: transports.streamId ? 'connecting' : 'disabled',
+    waku: transports.wakuUrl ? 'connecting' : 'disabled'
   }
   async function accept(items, source) {
     if (active.has(source)) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
@@ -40,15 +40,16 @@ async function main() {
   const app = createApp(accept, async () => {
     await db.one('SELECT 1 AS ok')
     return { status: 'ok', chainId: identity[0], rollup: identity[1], ...state }
-  }, transports.https)
-  server = app.listen(Number(process.env.PORT || 3000), process.env.BIND_ADDRESS || '0.0.0.0', () => console.log('Prover API listening'))
+  }, Boolean(transports.port))
+  const host = transports.port ? process.env.BIND_ADDRESS || '0.0.0.0' : '127.0.0.1'
+  server = app.listen(Number(transports.port || 3000), host, () => console.log('Prover API listening'))
   // The proving worker runs in a separate container without a public listener.
-  if (transports.streamr) {
+  if (transports.streamId) {
     const { StreamrClient } = require('@streamr/sdk')
     streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
-    subscription = require('./ingestion/streamr').receiveStream(streamr, process.env.STREAM_ID, accept, state, shutdown.signal)
+    subscription = require('./ingestion/streamr').receiveStream(streamr, transports.streamId, accept, state, shutdown.signal)
   }
-  const waku = transports.waku && receiveWaku(process.env.WAKU_REST_URL,
+  const waku = transports.wakuUrl && receiveWaku(transports.wakuUrl,
     process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)
   const stop = async () => {
     shutdown.abort()
