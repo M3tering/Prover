@@ -48,7 +48,12 @@ async function receiveWaku(url, topic, accept, state, signal, max = 1000) {
       while (pending.length && !signal.aborted) {
         const actions = decodeBatch(pending[0]?.message, topic)
         for (let offset = 0; offset < actions.length; offset += max) {
-          await accept(actions.slice(offset, offset + max), 'waku')
+          const batch = actions.slice(offset, offset + max)
+          const { accepted, duplicates, discarded } = await accept(batch, 'waku')
+          state.wakuLastIngest = {
+            at: new Date().toISOString(), messageHash: pending[0].messageHash,
+            meter: batch[0].m3ter_id, accepted, duplicates, discarded
+          }
         }
         pending.shift()
       }

@@ -31,7 +31,7 @@ test('a drained Waku page survives a transient ingest failure and honors the nod
       if(req.method === 'POST') subscriptions++
       res.end(JSON.stringify(subscriptions ? [defaultTopic] : []))
     } else if(req.url === '/health') res.end(JSON.stringify({protocolsHealth:[{'Filter Client':'READY'}]}))
-    else { reads++; res.end(JSON.stringify([{message:envelope(33n,2)}])) }
+    else { reads++; res.end(JSON.stringify([{messageHash:'0x'+'ab'.repeat(32),message:envelope(33n,2)}])) }
   })
   server.listen(0,'127.0.0.1'); await once(server,'listening')
   t.after(() => { abort.abort(); server.closeAllConnections(); server.close() })
@@ -41,7 +41,11 @@ test('a drained Waku page survives a transient ingest failure and honors the nod
     if (++calls === 1) throw new Error('temporary database outage')
     received.push(decode(batch[0]).nonce)
     if(received.length === 2) abort.abort()
+    return {accepted:0, duplicates:1, discarded:0}
   }, state, abort.signal, 1)
+  const {at,...last} = state.wakuLastIngest
+  assert.ok(Number.isFinite(Date.parse(at)))
+  assert.deepEqual(last,{messageHash:'0x'+'ab'.repeat(32),meter:33,accepted:0,duplicates:1,discarded:0})
   assert.deepEqual(received,[1,2])
   assert.equal(reads,1); assert.equal(subscriptions,1)
 })
