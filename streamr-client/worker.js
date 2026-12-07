@@ -45,9 +45,10 @@ function unresolved(root) {
 function firstCheckAt(root, interval, now = Date.now()) {
   if (unresolved(root).length) return now
   let latest = 0
-  for (const batch of fs.readdirSync(root)) {
+  for (const batch of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!batch.isDirectory()) continue
     for (const file of ['complete.json', 'replacement/complete.json']) {
-      const completed = fs.statSync(path.join(root, batch, file), { throwIfNoEntry: false })
+      const completed = fs.statSync(path.join(root, batch.name, file), { throwIfNoEntry: false })
       if (completed) latest = Math.max(latest, completed.mtimeMs)
     }
   }
