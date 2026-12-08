@@ -15,9 +15,12 @@ jobs:
       - run: cargo test --locked -p m3tering-protocol -p m3tering-prover
       - run: cargo build --locked -p m3tering-prover --features proving
       - name: Install pinned SP1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          curl -L https://sp1up.succinct.xyz | bash
-          "$HOME/.sp1/bin/sp1up" --version v6.3.1
+          # Run the installer from the SP1 v6.3.1 commit. It forwards GITHUB_TOKEN to cargo-prove.
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/succinctlabs/sp1/8252c2905ce32964df68248117015c61ebb854db/sp1up/sp1up -o "$RUNNER_TEMP/sp1up"
+          bash "$RUNNER_TEMP/sp1up" --version v6.3.1
           echo "$HOME/.sp1/bin" >> "$GITHUB_PATH"
       - name: Build guest
         run: |
@@ -49,9 +52,10 @@ jobs:
         with:
           node-version: '24.16.0'
           cache: npm
-          cache-dependency-path: streamr-client/package-lock.json
-      - run: npm ci --prefix streamr-client
-      - run: npm test --prefix streamr-client
+          cache-dependency-path: services/package-lock.json
+      - run: npm ci --prefix services
+      - run: node --test ops/test/*.test.cjs
+      - run: npm test --prefix services
         env:
           TEST_DATABASE_URL: postgres://m3tering:validation-only@localhost:5432/m3tering
       - run: sha256sum -c release/program.sha256

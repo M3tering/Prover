@@ -1,7 +1,7 @@
 const test = require('node:test'), assert = require('node:assert/strict')
 const { ed25519 } = require('@noble/curves/ed25519')
 const { once } = require('node:events')
-const { createApp } = require('../http')
+const { createApp } = require('../ingestion/http')
 const { ingest } = require('../validation')
 
 test('HTTP acknowledges and filters individual payloads while retaining transport and outage errors', async () => {
@@ -30,7 +30,7 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
   const app=createApp((body,source)=>{
     if(busy){const e=Error('ingestion busy; retry');e.status=429;throw e}
     return ingest(db,chain,body,source)
-  },async()=>({status:'ok'}))
+  },async()=>({status:'ok'}),true)
   const server=app.listen(0,'127.0.0.1');await once(server,'listening')
   async function post(body,raw=false) {
     const response=await fetch(`http://127.0.0.1:${server.address().port}/batch-payloads`,{
@@ -57,4 +57,28 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
     assert.equal((await post(action(3))).status,429)
     assert.equal(stored.size,1)
   } finally {server.closeAllConnections();await new Promise(resolve=>server.close(resolve))}
+})
+
+test('disabling HTTPS action intake keeps health available and skips parsing and ingestion', async () => {
+  let calls = 0
+  const app = createApp(() => { calls++ }, async () => ({status:'ok',https:'disabled'}))
+  const server = app.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const base = 'http://127.0.0.1:' + server.address().port
+  try {
+    assert.deepEqual(await (await fetch(base + '/health')).json(), {status:'ok',https:'disabled'})
+    const response = await fetch(base + '/batch-payloads', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{'})
+    assert.equal(response.status, 404)
+    assert.equal(calls, 0)
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }
+})
+
+test('only nonempty transport settings enable an action path', () => {
+  const { actionTransports } = require('../ingestion/transports')
+  const off = {port:'', streamId:'', wakuUrl:''}
+  assert.deepEqual(actionTransports({}), off)
+  assert.deepEqual(actionTransports({PORT:' ', STREAM_ID:'', WAKU_REST_URL:'  '}), off)
+  for (const port of ['', '8080']) for (const streamId of ['', 'stream']) for (const wakuUrl of ['', 'http://edge']) {
+    assert.deepEqual(actionTransports({PORT:port, STREAM_ID:streamId, WAKU_REST_URL:wakuUrl}), {port,streamId,wakuUrl})
+  }
 })

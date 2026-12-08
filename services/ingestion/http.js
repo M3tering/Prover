@@ -1,15 +1,15 @@
 'use strict'
 const express = require('express')
 
-function createApp(accept, health) {
+function createApp(accept, health, httpsEnabled = false) {
   const app = express()
   app.disable('x-powered-by')
-  app.use(express.json({ limit: '256kb', strict: false }))
   app.get('/health', async (_req, res) => {
     try { res.json(await health()) }
     catch { res.status(503).json({ status: 'database unavailable' }) }
   })
-  app.post('/batch-payloads', async (req, res) => {
+  if (!httpsEnabled) return app
+  app.post('/batch-payloads', express.json({ limit: '256kb', strict: false }), async (req, res) => {
     try { res.status(202).json(await accept(req.body, 'https')) }
     catch (error) {
       const status = [413, 429].includes(error.status) ? error.status : 503

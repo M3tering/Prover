@@ -13,12 +13,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 FROM ${NODE_IMAGE} AS dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ cmake ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY streamr-client/package*.json ./
+COPY services/package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 FROM ${NODE_IMAGE} AS api
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=dependencies /app/node_modules /app/node_modules
-COPY streamr-client /app
+COPY services /app
 WORKDIR /app
 USER node
 EXPOSE 3000

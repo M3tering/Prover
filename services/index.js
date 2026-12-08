@@ -1,14 +1,17 @@
 'use strict'
 require('dotenv').config({ quiet: true })
-const { createApp } = require('./http')
+const { defaultTopic, receiveWaku } = require('./ingestion/waku')
+const { actionTransports } = require('./ingestion/transports')
+const { createApp } = require('./ingestion/http')
 const pgp = require('pg-promise')()
-const { Chain, InvalidPayload, ingest } = require('./validation')
+const { Chain, ingest } = require('./validation')
 const MigrationManager = require('./db/migration-manager')
 
 async function main() {
   for (const key of ['DATABASE_URL', 'RPC_URL', 'ROLLUP_ADDRESS', 'CHAIN_ID']) {
     if (!process.env[key]) throw new Error(`Set ${key}`)
   }
+  const transports = actionTransports()
   const db = pgp(process.env.DATABASE_URL)
   // A dedicated connection keeps the migration advisory lock on the same session.
   await db.task(async connection => new MigrationManager(connection, require('path').join(__dirname, 'db/migrations')).runMigrations())
@@ -18,41 +21,43 @@ async function main() {
   if (bound.chain_id !== identity[0] || bound.rollup !== identity[1]) throw new Error('Database belongs to another chain/Rollup; use a new volume')
   const chain = new Chain(process.env.RPC_URL, process.env.ROLLUP_ADDRESS, process.env.CHAIN_ID)
   await chain.snapshot()
-  let active = false, subscription, streamr, server
-  const state = { streamr: process.env.STREAM_ID ? 'connecting' : 'disabled' }
+  const max = Number(process.env.MAX_BATCH_ACTIONS || 1000)
+  if (!Number.isSafeInteger(max) || max < 1) throw new Error('MAX_BATCH_ACTIONS must be a positive integer')
+  const active = new Set()
+  const shutdown = new AbortController()
+  let subscription, streamr, server
+  const state = {
+    https: transports.port ? 'enabled' : 'disabled',
+    streamr: transports.streamId ? 'connecting' : 'disabled',
+    waku: transports.wakuUrl ? 'connecting' : 'disabled'
+  }
   async function accept(items, source) {
-    if (active) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
-    active = true
-    try { return await ingest(db, chain, items, source, Number(process.env.MAX_BATCH_ACTIONS || 1000)) }
-    finally { active = false }
+    if (active.has(source)) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
+    active.add(source)
+    try { return await ingest(db, chain, items, source, max) }
+    finally { active.delete(source) }
   }
   const app = createApp(accept, async () => {
     await db.one('SELECT 1 AS ok')
     return { status: 'ok', chainId: identity[0], rollup: identity[1], ...state }
-  })
-  server = app.listen(Number(process.env.PORT || 3000), process.env.BIND_ADDRESS || '0.0.0.0', () => console.log('HTTP ingestion listening'))
+  }, Boolean(transports.port))
+  const host = transports.port ? process.env.BIND_ADDRESS || '0.0.0.0' : '127.0.0.1'
+  server = app.listen(Number(transports.port || 3000), host, () => console.log('Prover API listening'))
   // The proving worker runs in a separate container without a public listener.
-  if (process.env.STREAM_ID) {
+  if (transports.streamId) {
     const { StreamrClient } = require('@streamr/sdk')
     streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
-    // HTTP and the scheduler remain available while Streamr reconnects.
-    ;(async () => {
-      while (!subscription) {
-        try {
-          subscription = await streamr.subscribe(process.env.STREAM_ID, async data => {
-            try { const result = await accept(data, 'streamr'); console.log(`Streamr accepted ${result.accepted}, duplicates ${result.duplicates}, discarded ${result.discarded}`) }
-            catch (error) { console.warn('Streamr batch not queued:', error instanceof InvalidPayload ? error.message : 'temporarily unavailable') }
-          })
-          state.streamr = 'subscribed'
-          subscription.on('error', () => { state.streamr = 'error'; console.warn('Streamr subscription error') })
-        } catch { state.streamr = 'retrying'; await new Promise(resolve => setTimeout(resolve, 30000)) }
-      }
-    })()
+    subscription = require('./ingestion/streamr').receiveStream(streamr, transports.streamId, accept, state, shutdown.signal)
   }
+  const waku = transports.wakuUrl && receiveWaku(transports.wakuUrl,
+    process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)
   const stop = async () => {
+    shutdown.abort()
+    await waku
     console.log('Stopping node')
     server.close()
     if (streamr) await streamr.destroy()
+    await subscription
     pgp.end()
     process.exit(0)
   }
