@@ -70,6 +70,7 @@ services:
       <<: *environment
       PRIVATE_KEY: ${PRIVATE_KEY:?Set PRIVATE_KEY}
       SP1_PRIVATE_KEY: ${SP1_PRIVATE_KEY:?Set SP1_PRIVATE_KEY}
+      FORK_RPC_URL: ${FORK_RPC_URL:-}
       FORK_DIR: /data/forks
       SP1_ELF: /opt/m3tering/release/program.elf
       SP1_CACHE_DIR: /data/cache

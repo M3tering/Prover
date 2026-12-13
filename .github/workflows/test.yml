@@ -6,6 +6,15 @@ jobs:
   protocol:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-bookworm@sha256:d81f7b51697014367236d07ec58b54153fc28f828b72bf247fe5c7487520bcb0
+        env:
+          POSTGRES_USER: m3tering
+          POSTGRES_PASSWORD: validation-only
+          POSTGRES_DB: m3tering
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U m3tering" --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -41,10 +50,13 @@ jobs:
           ./genesis/build-guest
           cmp release/genesis.elf genesis/release/genesis.elf
           SP1_PROVER=light cargo prove vkey --elf release/genesis.elf | grep -Fx "$(jq -r .genesisVkey release/fork-rollup.json)"
-          stage=$(mktemp -d)
-          cp genesis/tests/fixtures/sepolia-12327720.rlp "$stage/witness.rlp"
-          cp fixtures/fork-genesis.json "$stage/snapshot.json"
-          FORK_OUTPUT="$stage" PROVER_RELEASE_DIR="$PWD/release" cargo run --locked -p m3tering-prover --features proving -- genesis-proof check
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - run: npm ci --prefix services --ignore-scripts
+      - run: node genesis/cli-test.cjs
+        env:
+          TEST_DATABASE_URL: postgres://m3tering:validation-only@localhost:5432/m3tering
 
   ingestion:
     runs-on: ubuntu-latest

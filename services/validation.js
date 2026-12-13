@@ -87,7 +87,7 @@ async function ingest(db, chain, items, source, max = 1000) {
     if (action.nonce <= state.nonce) { counts.discarded++; continue }
     try { authenticate(action, state.key) }
     catch (error) { if (!(error instanceof InvalidPayload)) throw error; counts.discarded++; continue }
-    valid.push(action)
+    valid.push({ ...action, key: state.key })
   }
   if (!valid.length) return counts
   // Acquire unique-index locks in a consistent order across concurrent requests.
@@ -101,9 +101,19 @@ async function ingest(db, chain, items, source, max = 1000) {
       [action.m3ter_id, action.nonce, action.energy, action.message, action.signature, source])
       if (row) counts.accepted++
       else {
-        const prior = await tx.one('SELECT message,signature FROM m3ter_payloads WHERE m3ter_id=$1 AND nonce=$2', [action.m3ter_id, action.nonce])
+        const prior = await tx.one('SELECT * FROM m3ter_payloads WHERE m3ter_id=$1 AND nonce=$2 FOR UPDATE', [action.m3ter_id, action.nonce])
         if (prior.message === action.message && prior.signature === action.signature) counts.duplicates++
-        else counts.discarded++
+        else if (prior.inherited_from && !prior.is_verified) {
+          // A retained parent signature must not reserve this nonce against
+          // a different key registered on the child. Keep the displaced bytes.
+          try { authenticate(prior, action.key); counts.discarded++; continue }
+          catch (error) { if (!(error instanceof InvalidPayload)) throw error }
+          await tx.none('INSERT INTO displaced_fork_payloads(parent,payload) SELECT inherited_from,to_jsonb(p) FROM m3ter_payloads p WHERE id=$1',prior.id)
+          await tx.none(`UPDATE m3ter_payloads SET message=$2,signature=$3,energy=$4,source=$5,
+            inherited_from=NULL,queue_status='pending',reason=NULL,checked_at=NULL,created_at=now() WHERE id=$1`,
+            [prior.id,action.message,action.signature,action.energy,source])
+          counts.accepted++
+        } else counts.discarded++
       }
     }
     return counts
