@@ -86,13 +86,15 @@ async function main() {
   const pgp = require('pg-promise')()
   const db = pgp(process.env.DATABASE_URL)
   try {
-    const expected = { chainId: process.env.CHAIN_ID, rollup: process.env.ROLLUP_ADDRESS }
-    const chain = new Chain(process.env.RPC_URL, expected.rollup, expected.chainId)
-    const report = await db.tx(async tx => {
-      await tx.none('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-      return inspect(tx, chain, expected)
+    await require('./fork/target.cjs').withActive(db, async row => {
+      const expected = { chainId: row.chain_id, rollup: row.rollup }
+      const chain = new Chain(process.env.RPC_URL, expected.rollup, expected.chainId)
+      const report = await db.tx(async tx => {
+        await tx.none('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        return inspect(tx, chain, expected)
+      })
+      console.log(args.includes('--json') ? JSON.stringify(report, null, 2) : format(report))
     })
-    console.log(args.includes('--json') ? JSON.stringify(report, null, 2) : format(report))
   } finally { pgp.end() }
 }
 

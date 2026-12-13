@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# Rust embeds dependency paths in panic locations. Use the prefix of the release build.
+guest_cache="${CARGO_HOME:-$HOME/.cargo}"
+cargo prove build --locked --output-directory release --elf-name genesis.elf \
+  "--rustflags=--remap-path-prefix=$guest_cache=/tmp/m3ter-fork-tools/cargo"

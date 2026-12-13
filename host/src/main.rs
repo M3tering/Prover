@@ -1,4 +1,5 @@
 mod budget;
+mod fork;
 use alloy::{
     eips::Encodable2718,
     network::{EthereumWallet, TransactionBuilder},
@@ -339,6 +340,173 @@ async fn funding(rpc: &Rpc, signer: Address, gas: u64) -> Result<(u128, u128)> {
     Ok((max_fee, priority))
 }
 #[cfg(feature = "proving")]
+async fn network_client() -> Result<sp1_sdk::NetworkProver> {
+    use sp1_sdk::{
+        network::{signer::NetworkSigner, NetworkMode},
+        ProverClient,
+    };
+    let network_key = required("SP1_PRIVATE_KEY")?;
+    let network_signer = NetworkSigner::local(&network_key)?;
+    Ok(ProverClient::builder()
+        .network_for(NetworkMode::Mainnet)
+        .signer(network_signer)
+        .build()
+        .await)
+}
+
+#[cfg(feature = "proving")]
+async fn network_proof(
+    client: &sp1_sdk::NetworkProver,
+    pk: &sp1_sdk::SP1ProvingKey,
+    elf: sp1_sdk::Elf,
+    stdin: sp1_sdk::SP1Stdin,
+    expected: &[u8],
+    out: &Path,
+    is_batch: bool,
+    before_purchase: impl std::future::Future<Output = Result<()>>,
+) -> Result<sp1_sdk::SP1ProofWithPublicValues> {
+    use sp1_sdk::{HashableKey, ProveRequest, Prover, ProvingKey, SP1ProofMode};
+    let timeout = Some(std::time::Duration::from_secs(env_u64(
+        "PROOF_TIMEOUT_SECONDS",
+        3600,
+    )?));
+    let proof = if out.join("proof.bin").exists() {
+        sp1_sdk::SP1ProofWithPublicValues::load(out.join("proof.bin"))?
+    } else if out.join("request.json").exists() {
+        let saved: Value = serde_json::from_slice(&std::fs::read(out.join("request.json"))?)?;
+        let request_id = B256::from_str(
+            saved["request_id"]
+                .as_str()
+                .context("missing SP1 request ID")?,
+        )?;
+        client.wait_proof(request_id, timeout, None).await?
+    } else {
+        ensure!(
+            !out.join("paid-attempt.json").exists(),
+            "ambiguous paid request: inspect network history before any new request"
+        );
+        // Execute locally before requesting a paid proof. Compare complete public values.
+        let execution = client
+            .execute(elf, stdin.clone())
+            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
+            .calculate_gas(true)
+            .await;
+        if let Err(error) = &execution {
+            if is_batch && error.to_string().contains("exceeded cycle limit") {
+                durable_json(
+                    &out.join("reduce-batch.json"),
+                    &json!({"reason":"cycle limit"}),
+                )?;
+            }
+        }
+        let (public, report) = execution?;
+        ensure!(
+            public.as_slice() == expected,
+            "guest/host statement mismatch"
+        );
+        let cycles = report
+            .total_instruction_count()
+            .checked_mul(110)
+            .and_then(|v| v.checked_div(100))
+            .ok_or_else(|| anyhow!("cycle overflow"))?;
+        let pgu = report
+            .gas()
+            .ok_or_else(|| anyhow!("SP1 execution did not report PGU"))?
+            .checked_mul(110)
+            .and_then(|v| v.checked_div(100))
+            .ok_or_else(|| anyhow!("PGU overflow"))?;
+        if cycles > env_u64("MAX_PROVER_CYCLES", 100_000_000)?
+            || pgu > env_u64("MAX_PROVER_PGU", 100_000_000)?
+        {
+            if is_batch {
+                durable_json(
+                    &out.join("reduce-batch.json"),
+                    &json!({"reason":"cycle/PGU admission"}),
+                )?;
+            }
+            bail!("batch exceeds configured proving budget; reduce action count before purchasing");
+        }
+        let params = client
+            .get_proof_request_params(SP1ProofMode::Groth16)
+            .await?;
+        let params = match params {
+            sp1_sdk::network::proto::GetProofRequestParamsResponse::Auction(p) => p,
+            _ => bail!("network does not provide auction prices"),
+        };
+        let price = match std::env::var("MAX_PRICE_PER_PGU").as_deref() {
+            Ok("auto") => params.max_price_per_pgu.parse::<u64>()?,
+            Ok(value) => value.parse::<u64>()?,
+            Err(_) => bail!("set MAX_PRICE_PER_PGU to auto or an explicit PROVE-wei cap"),
+        };
+        ensure!(
+            params.tick_size == 0 || price % params.tick_size == 0,
+            "MAX_PRICE_PER_PGU must be a multiple of the auction tick"
+        );
+        let base = params.base_fee.parse::<u64>()?;
+        let reserve = U256::from_str(&required("SP1_CREDIT_RESERVE_WEI")?)?;
+        let cost = U256::from(pgu)
+            .checked_mul(U256::from(price))
+            .and_then(|x| x.checked_add(U256::from(base)))
+            .and_then(|x| x.checked_add(reserve))
+            .ok_or_else(|| anyhow!("credit cost overflow"))?;
+        ensure!(
+            client.get_balance().await? >= cost,
+            "insufficient SP1 network credits (PROVE wei)"
+        );
+        if let Ok(cap) = std::env::var("MAX_PROOF_COST_WEI") {
+            if !cap.is_empty() {
+                let cap = U256::from_str(&cap)?;
+                ensure!(
+                    cost.checked_sub(reserve).is_some_and(|v| v <= cap),
+                    "proof quote exceeds MAX_PROOF_COST_WEI"
+                );
+            }
+        }
+        before_purchase.await?;
+        // Durable marker BEFORE any paid request. An ambiguous failure pauses the scheduler,
+        // including after a restart, instead of buying the same proof again.
+        let marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out.join("paid-attempt.json"))?;
+        serde_json::to_writer_pretty(
+            &marker,
+            &json!({"cycles":cycles,"pgu":pgu,"price_per_pgu":price,"maximum_cost_wei":cost.checked_sub(reserve),"program_vkey":pk.verifying_key().bytes32()}),
+        )?;
+        marker.sync_all()?;
+        let request_id = client
+            .prove(pk, stdin)
+            .groth16()
+            .cycle_limit(cycles)
+            .gas_limit(pgu)
+            .max_price_per_pgu(price)
+            .timeout(std::time::Duration::from_secs(env_u64(
+                "PROOF_TIMEOUT_SECONDS",
+                3600,
+            )?))
+            .request()
+            .await?;
+        durable_json(
+            &out.join("request.json"),
+            &json!({"request_id": request_id}),
+        )?;
+        client.wait_proof(request_id, timeout, None).await?
+    };
+    client.verify(&proof, pk.verifying_key(), None)?;
+    ensure!(
+        proof.public_values.as_slice() == expected,
+        "proof statement mismatch"
+    );
+    if !out.join("proof.bin").exists() {
+        let temporary = out.join("proof.bin.tmp");
+        proof.save(&temporary)?;
+        std::fs::File::open(&temporary)?.sync_all()?;
+        std::fs::rename(&temporary, out.join("proof.bin"))?;
+        std::fs::File::open(out)?.sync_all()?;
+    }
+    Ok(proof)
+}
+#[cfg(feature = "proving")]
 async fn prove_and_send(
     rpc: &Rpc,
     input: &Input,
@@ -346,10 +514,7 @@ async fn prove_and_send(
     b: budget::Budget,
     out: &Path,
 ) -> Result<()> {
-    use sp1_sdk::{
-        network::{signer::NetworkSigner, NetworkMode},
-        Elf, HashableKey, ProveRequest, Prover, ProverClient, ProvingKey, SP1ProofMode, SP1Stdin,
-    };
+    use sp1_sdk::{Elf, HashableKey, Prover, ProvingKey, SP1Stdin};
     let signer = PrivateKeySigner::from_str(&required("PRIVATE_KEY")?)?;
     // An OS lock serializes cooperating processes sharing a submission wallet.
     let lock = std::fs::OpenOptions::new()
@@ -398,13 +563,7 @@ async fn prove_and_send(
             && route[32..].iter().all(|x| *x == 0),
         "SP1 verifier route missing or frozen; do not buy a proof"
     );
-    let network_key = required("SP1_PRIVATE_KEY")?;
-    let network_signer = NetworkSigner::local(&network_key)?;
-    let client = ProverClient::builder()
-        .network_for(NetworkMode::Mainnet)
-        .signer(network_signer)
-        .build()
-        .await;
+    let client = network_client().await?;
     let elf = Elf::from(std::fs::read(required("SP1_ELF")?)?);
     let pk = client.setup(elf.clone()).await?;
     let onchain = rpc
@@ -414,145 +573,23 @@ async fn prove_and_send(
         B256::from(onchain.to_be_bytes::<32>()) == B256::from_str(&pk.verifying_key().bytes32())?,
         "deployed program key differs from prover guest"
     );
-    let timeout = Some(std::time::Duration::from_secs(env_u64(
-        "PROOF_TIMEOUT_SECONDS",
-        3600,
-    )?));
-    let proof = if out.join("proof.bin").exists() {
-        sp1_sdk::SP1ProofWithPublicValues::load(out.join("proof.bin"))?
-    } else if out.join("request.json").exists() {
-        let saved: Value = serde_json::from_slice(&std::fs::read(out.join("request.json"))?)?;
-        let request_id = B256::from_str(
-            saved["request_id"]
-                .as_str()
-                .context("missing SP1 request ID")?,
-        )?;
-        client.wait_proof(request_id, timeout, None).await?
-    } else {
-        ensure!(
-            !out.join("paid-attempt.json").exists(),
-            "ambiguous paid request: inspect network history before any new request"
-        );
-        let mut stdin = SP1Stdin::new();
-        stdin.write(input);
-        // Execute locally before requesting a paid proof. Compare complete public values.
-        let execution = client
-            .execute(elf, stdin.clone())
-            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
-            .calculate_gas(true)
-            .await;
-        if let Err(error) = &execution {
-            if error.to_string().contains("exceeded cycle limit") {
-                durable_json(
-                    &out.join("reduce-batch.json"),
-                    &json!({"reason":"cycle limit"}),
-                )?;
-            }
-        }
-        let (public, report) = execution?;
-        ensure!(
-            public.as_slice() == t.public_values.as_slice(),
-            "guest/host statement mismatch"
-        );
-        let cycles = report
-            .total_instruction_count()
-            .checked_mul(110)
-            .and_then(|v| v.checked_div(100))
-            .ok_or_else(|| anyhow!("cycle overflow"))?;
-        let pgu = report
-            .gas()
-            .ok_or_else(|| anyhow!("SP1 execution did not report PGU"))?
-            .checked_mul(110)
-            .and_then(|v| v.checked_div(100))
-            .ok_or_else(|| anyhow!("PGU overflow"))?;
-        if cycles > env_u64("MAX_PROVER_CYCLES", 100_000_000)?
-            || pgu > env_u64("MAX_PROVER_PGU", 100_000_000)?
-        {
-            durable_json(
-                &out.join("reduce-batch.json"),
-                &json!({"reason":"cycle/PGU admission"}),
-            )?;
-            bail!("batch exceeds configured proving budget; reduce action count before purchasing");
-        }
-        let params = client
-            .get_proof_request_params(SP1ProofMode::Groth16)
-            .await?;
-        let params = match params {
-            sp1_sdk::network::proto::GetProofRequestParamsResponse::Auction(p) => p,
-            _ => bail!("network does not provide auction prices"),
-        };
-        let price = match std::env::var("MAX_PRICE_PER_PGU").as_deref() {
-            Ok("auto") => params.max_price_per_pgu.parse::<u64>()?,
-            Ok(value) => value.parse::<u64>()?,
-            Err(_) => bail!("set MAX_PRICE_PER_PGU to auto or an explicit PROVE-wei cap"),
-        };
-        ensure!(
-            params.tick_size == 0 || price % params.tick_size == 0,
-            "MAX_PRICE_PER_PGU must be a multiple of the auction tick"
-        );
-        let base = params.base_fee.parse::<u64>()?;
-        let reserve = U256::from_str(&required("SP1_CREDIT_RESERVE_WEI")?)?;
-        let cost = U256::from(pgu)
-            .checked_mul(U256::from(price))
-            .and_then(|x| x.checked_add(U256::from(base)))
-            .and_then(|x| x.checked_add(reserve))
-            .ok_or_else(|| anyhow!("credit cost overflow"))?;
-        ensure!(
-            client.get_balance().await? >= cost,
-            "insufficient SP1 network credits (PROVE wei)"
-        );
-        if let Ok(cap) = std::env::var("MAX_PROOF_COST_WEI") {
-            if !cap.is_empty() {
-                let cap = U256::from_str(&cap)?;
-                ensure!(
-                    cost.checked_sub(reserve).is_some_and(|v| v <= cap),
-                    "proof quote exceeds MAX_PROOF_COST_WEI"
-                );
-            }
-        }
-        preflight(rpc, input, t).await?;
-        funding(rpc, signer.address(), estimated).await?;
-        // Durable marker BEFORE any paid request. An ambiguous failure pauses the scheduler,
-        // including after a restart, instead of buying the same proof again.
-        let marker = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(out.join("paid-attempt.json"))?;
-        serde_json::to_writer_pretty(
-            &marker,
-            &json!({"cycles":cycles,"pgu":pgu,"price_per_pgu":price,"maximum_cost_wei":cost.checked_sub(reserve),"program_vkey":pk.verifying_key().bytes32()}),
-        )?;
-        marker.sync_all()?;
-        let request_id = client
-            .prove(&pk, stdin)
-            .groth16()
-            .cycle_limit(cycles)
-            .gas_limit(pgu)
-            .max_price_per_pgu(price)
-            .timeout(std::time::Duration::from_secs(env_u64(
-                "PROOF_TIMEOUT_SECONDS",
-                3600,
-            )?))
-            .request()
-            .await?;
-        durable_json(
-            &out.join("request.json"),
-            &json!({"request_id": request_id}),
-        )?;
-        client.wait_proof(request_id, timeout, None).await?
-    };
-    client.verify(&proof, pk.verifying_key(), None)?;
-    ensure!(
-        proof.public_values.as_slice() == t.public_values.as_slice(),
-        "proof statement mismatch"
-    );
-    if !out.join("proof.bin").exists() {
-        let temporary = out.join("proof.bin.tmp");
-        proof.save(&temporary)?;
-        std::fs::File::open(&temporary)?.sync_all()?;
-        std::fs::rename(&temporary, out.join("proof.bin"))?;
-        std::fs::File::open(out)?.sync_all()?;
-    }
+    let mut stdin = SP1Stdin::new();
+    stdin.write(input);
+    let proof = network_proof(
+        &client,
+        &pk,
+        elf,
+        stdin,
+        t.public_values.as_slice(),
+        out,
+        true,
+        async {
+            preflight(rpc, input, t).await?;
+            funding(rpc, signer.address(), estimated).await?;
+            Ok(())
+        },
+    )
+    .await?;
     preflight(rpc, input, t).await?;
     let data = commitStateCall {
         updates: t.payload.clone().into(),
@@ -860,6 +897,13 @@ async fn network_status() -> Result<()> {
 async fn main() -> Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "plan".into());
     #[cfg(feature = "proving")]
+    if mode == "genesis-proof" {
+        return fork::proof().await;
+    }
+    if mode == "fork" {
+        return fork::command();
+    }
+    #[cfg(feature = "proving")]
     if mode == "network-status" {
         return network_status().await;
     }
@@ -878,7 +922,7 @@ async fn main() -> Result<()> {
             .timeout(std::time::Duration::from_secs(60))
             .build()?,
     };
-    let rollup = required("ROLLUP_ADDRESS")?.parse()?;
+    let (_target_guard, rollup) = fork::active_target().await?;
     let out = std::path::PathBuf::from(
         std::env::var("OUTPUT_DIR").unwrap_or_else(|_| "prover-output".into()),
     );

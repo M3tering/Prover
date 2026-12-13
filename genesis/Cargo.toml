@@ -1,0 +1,18 @@
+[package]
+name = "rollup-genesis"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+alloy-primitives = { version = "=1.4.1", features = ["rlp"] }
+alloy-rlp = { version = "=0.3.12", features = ["derive"] }
+alloy-trie = { version = "=0.9.4", features = ["ethereum"] }
+
+[target.'cfg(target_os = "zkvm")'.dependencies]
+sp1-zkvm = "=6.3.1"
+
+[profile.release]
+panic = "abort"
+
+[workspace]

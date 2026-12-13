@@ -76,6 +76,23 @@ Use `./node gaps` to see which readings are pending and whether any nonces are m
 
 The Streamr subscriber processes one message at a time. A transient validation-service failure gets two short retries before the subscriber advances. The next publisher rebroadcast covers longer outages.
 
+## Forking a Rollup
+
+Use a name to identify the fork. The first command captures the active parent at a finalized block, discovers occupied words and registered keys from its events, and verifies the private snapshot in SP1 without purchasing a proof. The second command reuses those files, obtains a Groth16 proof from the SP1 network, deploys the child, and makes it this node’s commitment target.
+
+```sh
+./node fork december
+./node fork december --broadcast
+```
+
+You can run just the second command. To export a proof and constructor inputs without switching the node, use `./node fork december --prove`. The worker’s proofs volume stores `snapshot.json`, `witness.rlp`, `proof.hex` and the SP1 request under `/data/forks/december/`. Reuse the same name to resume. To pick an earlier finalized block, supply `--block NUMBER` on the first invocation. With limited RPC log history, supply candidate meter IDs as `--ids '[4,8,32,33]'`. Include every registered key and at least one ID per occupied word. The guest recomputes the complete parent storage root, so omitted data fails verification. Use an Ethereum RPC that exposes historical state, account proofs and estimation with state overrides. The worker image includes the genesis ELF and matching contract creation bytecode.
+
+**Cutover.** Normal batches can continue on the parent while genesis is being proved. Before deployment, the command waits for active node work and checks for unresolved paid parent batches. It checks gas and balances, journals one signed Ethereum transaction in PostgreSQL, and pauses parent submissions. Once the canonical creation receipt is finalized and its fork event matches, a single database transaction switches the active address and reclassifies queued readings against the imported nonces. The worker and ingestion API resolve that address automatically, including after restarts. A reverted deployment keeps the parent active. If the CLI disconnects after journaling, the worker resumes the same signed transaction. Back up the database and proofs volume together.
+
+Owners must register their keys on the child before that meter’s readings can advance. Retained readings newer than the snapshot are rechecked against those keys. Readings already counted at genesis stay consumed. Existing proof archives stay associated with the parent. The node’s switch is local; other nodes and applications choose their own canonical address. The constructor imports all nonzero words in one creation transaction and needs the parent block within Ethereum’s block-hash history when the transaction lands.
+
+The release manifest in `release/fork-rollup.json` pins the Rollup source revision and genesis verification key. Contributors can rebuild the guest using `./genesis/build-guest` with SP1 v6.3.1 and compare it with `release/genesis.elf`.
+
 ## Read the on-chain state
 
 The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The low 40 bits hold cumulative Wh and the high 24 bits hold the nonce.

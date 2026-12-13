@@ -54,12 +54,11 @@ function firstCheckAt(root, interval, now = Date.now()) {
   }
   return latest ? Math.max(now, latest + interval * 1000) : now
 }
-function startWorker(db, chain, state, lookupRequest = requestDetails) {
-  const root = process.env.BATCH_DIR || '/data/batches'
+function startWorker(db, chain, state, lookupRequest = requestDetails, guard = job => job(), root = process.env.BATCH_DIR || '/data/batches') {
   fs.mkdirSync(root, { recursive: true })
   state = new Proxy(state, { set(object, name, value) {
     object[name] = value
-    const file = path.join(path.dirname(root), 'status.json')
+    const file = path.join(path.dirname(process.env.BATCH_DIR || '/data/batches'), 'status.json')
     fs.writeFileSync(file + '.tmp', JSON.stringify({ ...object, updatedAt: new Date().toISOString() }))
     fs.renameSync(file + '.tmp', file)
     return true
@@ -179,29 +178,31 @@ function startWorker(db, chain, state, lookupRequest = requestDetails) {
   async function tick() {
     if (stopping) return
     try {
-      const blocked = unresolved(root)
-      if (blocked.length) {
-        if (process.env.PROVING_ENABLED !== 'true') { state.worker = 'recovery paused by configuration'; return }
-        await recoverBatch(path.join(root, blocked[0]))
-        return
-      }
-      if (!await queueReady()) { state.worker = 'idle'; return }
-      if (process.env.PROVING_ENABLED !== 'true') { state.worker = 'paused by configuration'; return }
-      let maxActions = Number(process.env.MAX_ACTIONS || 10000)
-      // Halve only after a local cycle/PGU admission failure, before any purchase.
-      while (!stopping) {
-        const out = path.join(root, new Date().toISOString().replace(/[:.]/g, '-') + '-' + require('crypto').randomBytes(4).toString('hex'))
-        fs.mkdirSync(out)
-        state.worker = 'proving'
-        const exit = await runHost(out, 'run', maxActions)
-        if (exit && !stopping && has(out, 'request.json') && !has(out, 'proof.bin') && !has(out, 'transaction.json')) {
-          await recoverBatch(out)
-          break
+      await guard(async () => {
+        const blocked = unresolved(root)
+        if (blocked.length) {
+          if (process.env.PROVING_ENABLED !== 'true') { state.worker = 'recovery paused by configuration'; return }
+          await recoverBatch(path.join(root, blocked[0]))
+          return
         }
-        if (exit === 0 || maxActions <= 1 || fs.existsSync(path.join(out,'paid-attempt.json')) || !fs.existsSync(path.join(out,'reduce-batch.json'))) break
-        maxActions = Math.max(1, Math.floor(maxActions / 2))
-        console.log(`Reducing local execution batch to ${maxActions} actions before any proof purchase`)
-      }
+        if (!await queueReady()) { state.worker = 'idle'; return }
+        if (process.env.PROVING_ENABLED !== 'true') { state.worker = 'paused by configuration'; return }
+        let maxActions = Number(process.env.MAX_ACTIONS || 10000)
+        // Halve only after a local cycle/PGU admission failure, before any purchase.
+        while (!stopping) {
+          const out = path.join(root, new Date().toISOString().replace(/[:.]/g, '-') + '-' + require('crypto').randomBytes(4).toString('hex'))
+          fs.mkdirSync(out)
+          state.worker = 'proving'
+          const exit = await runHost(out, 'run', maxActions)
+          if (exit && !stopping && has(out, 'request.json') && !has(out, 'proof.bin') && !has(out, 'transaction.json')) {
+            await recoverBatch(out)
+            break
+          }
+          if (exit === 0 || maxActions <= 1 || fs.existsSync(path.join(out,'paid-attempt.json')) || !fs.existsSync(path.join(out,'reduce-batch.json'))) break
+          maxActions = Math.max(1, Math.floor(maxActions / 2))
+          console.log(`Reducing local execution batch to ${maxActions} actions before any proof purchase`)
+        }
+      })
     } catch { state.worker = 'retrying after error'; console.warn('Worker check failed; retrying at next interval') }
     finally { if (!stopping) timer = setTimeout(() => { activeTask = tick() }, interval * 1000) }
   }
