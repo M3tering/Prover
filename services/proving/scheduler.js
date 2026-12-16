@@ -9,29 +9,54 @@ const { authenticate } = require('../validation')
 // it cannot stall unrelated meters. Recheck invalidated signatures after rotation.
 async function prepare(db, chain, limit = 10000) {
   const snapshot = await chain.snapshot('finalized')
-  const rows = await db.any(`SELECT * FROM m3ter_payloads WHERE NOT is_verified
-    ORDER BY checked_at NULLS FIRST,m3ter_id,nonce LIMIT $1`, [limit])
-  rows.sort((a,b) => Number(a.m3ter_id) - Number(b.m3ter_id) || Number(a.nonce) - Number(b.nonce))
-  const states = new Map()
-  for (const row of rows) {
-    const id = Number(row.m3ter_id)
-    if (!states.has(id)) states.set(id, { ...await snapshot.meter(id), energy: 0n })
-    const state = states.get(id)
-    let status = 'waiting', reason = 'nonce gap', consumed = false
-    if (Number(row.nonce) <= state.nonce && !state.advanced) { consumed = true; status = 'consumed'; reason = null }
-    else {
-      try {
-        authenticate({ ...row, m3ter_id: id }, state.key)
-        if (Number(row.nonce) === state.nonce + 1) {
-          const energy = state.energy + BigInt(row.energy)
-          if (state.account + energy / 1000n > (1n << 40n) - 1n) { status = 'waiting'; reason = 'account capacity exhausted' }
-          else { status = 'ready'; reason = null; state.nonce++; state.energy = energy; state.advanced = true }
-        }
-      } catch { status = 'waiting'; reason = 'signature does not match current key' }
-    }
-    await db.none('UPDATE m3ter_payloads SET queue_status=$2,reason=$3,is_verified=$4,checked_at=now() WHERE id=$1', [row.id, status, reason, consumed])
+  const meters = await db.any('SELECT DISTINCT m3ter_id FROM m3ter_payloads WHERE NOT is_verified ORDER BY m3ter_id')
+  if (!meters.length) return 0
+  const states = []
+  for (const { m3ter_id } of meters) {
+    const id = Number(m3ter_id)
+    states.push({ id, ...await snapshot.meter(id) })
   }
-  return rows.length
+  return db.tx(async tx => {
+    await tx.none(`UPDATE m3ter_payloads SET queue_status='pending',reason=NULL
+      WHERE NOT is_verified AND queue_status='ready'`)
+    let selected = 0
+    for (const { id, key, nonce, account } of states) {
+      await tx.none(`UPDATE m3ter_payloads SET is_verified=true,queue_status='consumed',reason=NULL,checked_at=now()
+        WHERE m3ter_id=$1 AND NOT is_verified AND nonce <= $2`, [id, nonce])
+      if (selected === limit) continue
+      // Only a consecutive prefix can enter the guest. The batch limit counts
+      // accepted actions, so a gap in one meter never consumes another's budget.
+      const rows = await tx.any(`SELECT id,nonce,energy,message,signature FROM m3ter_payloads
+        WHERE m3ter_id=$1 AND NOT is_verified AND nonce BETWEEN $2 AND $3
+        ORDER BY nonce`, [id, nonce + 1, nonce + limit - selected])
+      const ready = []
+      let energy = 0n
+      for (const row of rows) {
+        const next = nonce + ready.length + 1
+        let reason
+        if (Number(row.nonce) !== next) reason = 'nonce gap'
+        else {
+          try {
+            authenticate(row, key)
+            if (parseInt(row.message.slice(0, 8), 16) !== next ||
+                parseInt(row.message.slice(8), 16) !== Number(row.energy)) throw Error('fields')
+            energy += BigInt(row.energy)
+            if (account + energy / 1000n > (1n << 40n) - 1n) reason = 'account capacity exhausted'
+          } catch { reason = 'invalid signed action for current key' }
+        }
+        if (reason) {
+          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason=$2,checked_at=now() WHERE id=$1", [row.id, reason])
+          break
+        }
+        ready.push(row.id)
+      }
+      if (ready.length) {
+        await tx.none("UPDATE m3ter_payloads SET queue_status='ready',reason=NULL,checked_at=now() WHERE id=ANY($1::int[])", [ready])
+        selected += ready.length
+      }
+    }
+    return selected
+  })
 }
 function unresolved(root) {
   if (!fs.existsSync(root)) return []
@@ -177,6 +202,7 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
   }
   async function tick() {
     if (stopping) return
+    let nextCheck = interval
     try {
       await guard(async () => {
         const blocked = unresolved(root)
@@ -203,8 +229,12 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
           console.log(`Reducing local execution batch to ${maxActions} actions before any proof purchase`)
         }
       })
-    } catch { state.worker = 'retrying after error'; console.warn('Worker check failed; retrying at next interval') }
-    finally { if (!stopping) timer = setTimeout(() => { activeTask = tick() }, interval * 1000) }
+    } catch (error) {
+      nextCheck = Math.min(interval, 300)
+      state.worker = 'retrying after error'
+      console.warn('Worker check failed (%s); retrying in %d seconds', error.code || error.name || 'Error', nextCheck)
+    }
+    finally { if (!stopping) timer = setTimeout(() => { activeTask = tick() }, nextCheck * 1000) }
   }
   const first = firstCheckAt(root, interval)
   const delay = Math.max(1000, first - Date.now())
