@@ -27,12 +27,13 @@ jobs:
         with:
           node-version: '24.16.0'
           cache: npm
-          cache-dependency-path: streamr-client/package-lock.json
+          cache-dependency-path: services/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev protobuf-compiler
       - run: cargo fmt --all -- --check
+      - run: node --test ops/test/*.test.cjs
       - run: cargo test --locked -p m3tering-protocol -p m3tering-prover
-      - run: npm ci --prefix streamr-client
-      - run: npm test --prefix streamr-client
+      - run: npm ci --prefix services
+      - run: npm test --prefix services
         env:
           TEST_DATABASE_URL: postgres://m3tering:validation-only@localhost:5432/m3tering
       - run: sha256sum -c release/program.sha256

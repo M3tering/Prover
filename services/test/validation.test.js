@@ -2,7 +2,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { ed25519 } = require('@noble/curves/ed25519')
 const { decode, authenticate, ingest } = require('../validation')
-const { prepare, unresolved } = require('../worker')
+const { prepare, unresolved } = require('../proving/scheduler')
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path')
 const secret = new Uint8Array(32).fill(42), key = Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
 function signed(id, nonce, energy = 600) {
@@ -34,12 +34,21 @@ test('invalid entries are discarded without DB writes; RPC failures remain retry
   await assert.rejects(ingest(db,unavailable,[signed(22,1),signed(23,1)],'https'),/RPC unavailable/)
   assert.equal(writes,0)
 })
-test('nonce gaps do not block other meters; consecutive actions aggregate before flooring', async () => {
-  const rows = [signed(1,2),signed(2,1),signed(2,2)].map((x,i)=>({...decode(x),id:i+1}))
-  const updates=[]
-  await prepare({any:async()=>rows,none:async(_,args)=>updates.push(args)}, {snapshot:async()=>({meter:async()=>({key,nonce:0,account:0n})})})
-  assert.deepEqual(updates.map(x=>x[1]), ['waiting','ready','ready'])
-  assert.deepEqual(updates.map(x=>x[3]), [false,false,false])
+test('a gapped meter cannot spend the action budget of a later meter', async () => {
+  const rows = [signed(1,2), signed(1,3), signed(2,1), signed(2,2), signed(2,3)].map((x,i)=>({...decode(x),id:i+1}))
+  const ready = [], waiting = []
+  const tx = {
+    any: async (_, [meter, start, end]) => rows.filter(r => r.m3ter_id === meter && r.nonce >= start && r.nonce <= end),
+    none: async (sql, args) => {
+      if (sql.includes('=ANY')) ready.push(...args[0])
+      if (sql.includes("queue_status='waiting'")) waiting.push(args[0])
+    }
+  }
+  const db = {any: async () => [{m3ter_id:1},{m3ter_id:2}], tx: run => run(tx)}
+  const chain = {snapshot: async () => ({meter: async () => ({key,nonce:0,account:0n})})}
+  assert.equal(await prepare(db, chain, 2), 2)
+  assert.deepEqual(ready, [3,4])
+  assert.deepEqual(waiting, [1])
 })
 test('paid-attempt marker blocks fresh proving across restart until completion', () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'prover-test-'));const dir=path.join(root,'batch');fs.mkdirSync(dir)
@@ -49,7 +58,7 @@ test('paid-attempt marker blocks fresh proving across restart until completion',
 })
 module.exports={signed,key}
 test('scheduler reduces only unpaid local-admission failures and stops once a paid marker exists', async () => {
-  const { startWorker } = require('../worker')
+  const { startWorker } = require('../proving/scheduler')
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'scheduler-test-'))
   const binary=path.join(root,'fake-host')
   fs.writeFileSync(binary,`#!/usr/bin/env node

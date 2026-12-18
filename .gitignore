@@ -8,3 +8,7 @@
 
 backups/
 release/m3tering-prover
+
+/genesis/target/
+/genesis/release/
+/forks/
