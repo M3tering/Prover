@@ -5,56 +5,62 @@ const { decode, authenticate, ingest } = require('../validation')
 const { prepare, unresolved } = require('../proving/scheduler')
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path')
 const secret = new Uint8Array(32).fill(42), key = Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
-function signed(id, nonce, energy = 600) {
-  const message = Buffer.alloc(8); message.writeUInt32BE(nonce); message.writeUInt32BE(energy, 4)
+function signed(id, total) {
+  const message = Buffer.alloc(9); message.writeBigUInt64BE(BigInt(total), 1)
   return { m3ter_id: id, message: message.toString('hex') + Buffer.from(ed25519.sign(message, secret)).toString('hex') }
 }
-test('wire prefix, signed fields and capacity', () => {
-  const action = decode({ ...signed(22, 1), nonce: 999, energy: 999 })
-  assert.equal(action.nonce, 1); assert.equal(action.energy, 600); authenticate(action, key)
-  for (const value of [signed(-1,1), signed(17179869184,1), signed(1,0), signed(1,16777216), {m3ter_id:1,message:signed(1,1).message.slice(0,-2)}]) assert.throws(()=>decode(value))
+test('signed format, full uint64 capacity and independent transport metadata', () => {
+  const max = (1n << 64n) - 1n
+  const action = decode({...signed(22,max), energy:999})
+  assert.equal(action.energy, max); authenticate(action,key)
+  for(const item of [signed(-1,1),signed(17179869184,1),{m3ter_id:1,message:signed(1,1).message.slice(0,-2)},
+    {m3ter_id:22,message:'01'+signed(22,max).message.slice(2)}]) assert.throws(()=>decode(item))
   for (const suffix of ['00'.repeat(500), 'garbage', 'f']) {
-    const tailed = decode({m3ter_id:22,message:'0X'+signed(22,1).message+suffix})
-    assert.deepEqual(tailed, action); authenticate(tailed,key)
+    assert.deepEqual(decode({m3ter_id:22,message:'0X'+signed(22,max).message+suffix}),action)
   }
-  assert.throws(()=>decode({m3ter_id:22,message:'zz'+signed(22,1).message}))
-  const tampered = { ...action, message: '00000001000007d0' }
-  assert.throws(()=>authenticate(tampered,key)); assert.throws(()=>authenticate(action,'00'.repeat(32)))
+  assert.throws(()=>authenticate({...action,message:'000000000000000001'},key))
+  assert.throws(()=>authenticate(action,'00'.repeat(32)))
   assert.throws(()=>authenticate({...action,signature:'00'.repeat(64)},key))
 })
 test('invalid entries are discarded without DB writes; RPC failures remain retryable', async () => {
   let writes = 0
   const db = { tx: async () => { writes++ } }
-  const chain = { snapshot: async () => ({meter: async () => ({key,nonce:0})}) }
-  const bad = signed(23,1); bad.message = bad.message.slice(0,16) + '00'.repeat(64)
+  const chain = { snapshot: async () => ({meter: async () => ({key,account:0n})}) }
+  const bad = signed(23,1); bad.message = bad.message.slice(0,18) + '00'.repeat(64)
   assert.deepEqual(await ingest(db,chain,[bad,{message:'bad'},null,signed(1,0)],'https'),{accepted:0,duplicates:0,discarded:4})
-  assert.deepEqual(await ingest(db,{snapshot:async()=>({meter:async()=>({key,nonce:1})})},[signed(22,1)],'https'),{accepted:0,duplicates:0,discarded:1})
+  assert.deepEqual(await ingest(db,{snapshot:async()=>({meter:async()=>({key,account:1n})})},[signed(22,1)],'https'),{accepted:0,duplicates:0,discarded:1})
   assert.deepEqual(await ingest(db,chain,[],'https'),{accepted:0,duplicates:0,discarded:0})
-  const unavailable={snapshot:async()=>({meter:async id=>{if(id===23)throw Error('RPC unavailable');return {key,nonce:0}}})}
+  const unavailable={snapshot:async()=>({meter:async id=>{if(id===23)throw Error('RPC unavailable');return {key,account:0n}}})}
   await assert.rejects(ingest(db,unavailable,[signed(22,1),signed(23,1)],'https'),/RPC unavailable/)
   assert.equal(writes,0)
 })
-test('a gapped meter cannot spend the action budget of a later meter', async () => {
-  const rows = [signed(1,2), signed(1,3), signed(2,1), signed(2,2), signed(2,3)].map((x,i)=>({...decode(x),id:i+1}))
+test('only the highest valid total uses budget even after key rotation', async () => {
+  const rows = [signed(1,900),signed(1,500),signed(1,1),signed(2,700)].map((a,i)=>({...decode(a),id:i+1}))
+  rows[0].signature = '00'.repeat(64)
   const ready = [], waiting = []
   const tx = {
-    any: async (_, [meter, start, end]) => rows.filter(r => r.m3ter_id === meter && r.nonce >= start && r.nonce <= end),
-    none: async (sql, args) => {
-      if (sql.includes('=ANY')) ready.push(...args[0])
-      if (sql.includes("queue_status='waiting'")) waiting.push(args[0])
+    any: async (_, [meter]) => rows.filter(r=>r.m3ter_id === meter),
+    none: async (sql,args) => {
+      if(sql.includes("SET queue_status='ready'")) ready.push(args[0])
+      if(sql.includes("SET queue_status='waiting'")) waiting.push(args[0])
     }
   }
-  const db = {any: async () => [{m3ter_id:1},{m3ter_id:2}], tx: run => run(tx)}
-  const chain = {snapshot: async () => ({meter: async () => ({key,nonce:0,account:0n})})}
-  assert.equal(await prepare(db, chain, 2), 2)
-  assert.deepEqual(ready, [3,4])
-  assert.deepEqual(waiting, [1])
+  const db = {any:async()=>[{m3ter_id:1},{m3ter_id:2}],tx:run=>run(tx)}
+  const chain = {snapshot:async()=>({meter:async()=>({key,account:0n})})}
+  assert.equal(await prepare(db,chain,2),2)
+  assert.deepEqual(ready,[2,4]); assert.deepEqual(waiting,[1])
 })
 test('paid-attempt marker blocks fresh proving across restart until completion', () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'prover-test-'));const dir=path.join(root,'batch');fs.mkdirSync(dir)
   assert.deepEqual(unresolved(root),[]);fs.writeFileSync(path.join(dir,'paid-attempt.json'),'{}')
   assert.deepEqual(unresolved(root),['batch']);fs.writeFileSync(path.join(dir,'complete.json'),'{}');assert.deepEqual(unresolved(root),[])
   fs.rmSync(root,{recursive:true})
+})
+test('shared register fixture matches Console and Solidity', () => {
+  const v = require('../../fixtures/register.json')
+  const action = decode({m3ter_id:7,message:v.message+v.signature})
+  authenticate(action,v.key)
+  assert.equal(action.energy.toString(),v.total)
 })
 module.exports={signed,key}
 test('scheduler reduces only unpaid local-admission failures and stops once a paid marker exists', async () => {

@@ -19,6 +19,7 @@ FROM ${NODE_IMAGE} AS api
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=dependencies /app/node_modules /app/node_modules
 COPY services /app
+COPY fixtures/register.json /fixtures/register.json
 WORKDIR /app
 USER node
 EXPOSE 3000

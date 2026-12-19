@@ -3,10 +3,9 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { requestDetails, failurePolicy } = require('./sp1-recovery')
-const { authenticate } = require('../validation')
+const { authenticate, decode } = require('../validation')
 
-// Refresh eligibility against one confirmed chain snapshot. A missing nonce waits;
-// it cannot stall unrelated meters. Recheck invalidated signatures after rotation.
+// One authenticated maximum per meter. A stale key must not hide a lower valid total.
 async function prepare(db, chain, limit = 10000) {
   const snapshot = await chain.snapshot('finalized')
   const meters = await db.any('SELECT DISTINCT m3ter_id FROM m3ter_payloads WHERE NOT is_verified ORDER BY m3ter_id')
@@ -20,39 +19,25 @@ async function prepare(db, chain, limit = 10000) {
     await tx.none(`UPDATE m3ter_payloads SET queue_status='pending',reason=NULL
       WHERE NOT is_verified AND queue_status='ready'`)
     let selected = 0
-    for (const { id, key, nonce, account } of states) {
+    for (const { id, key, account } of states) {
       await tx.none(`UPDATE m3ter_payloads SET is_verified=true,queue_status='consumed',reason=NULL,checked_at=now()
-        WHERE m3ter_id=$1 AND NOT is_verified AND nonce <= $2`, [id, nonce])
+        WHERE m3ter_id=$1 AND NOT is_verified AND energy <= $2`, [id, account.toString()])
       if (selected === limit) continue
-      // Only a consecutive prefix can enter the guest. The batch limit counts
-      // accepted actions, so a gap in one meter never consumes another's budget.
-      const rows = await tx.any(`SELECT id,nonce,energy,message,signature FROM m3ter_payloads
-        WHERE m3ter_id=$1 AND NOT is_verified AND nonce BETWEEN $2 AND $3
-        ORDER BY nonce`, [id, nonce + 1, nonce + limit - selected])
-      const ready = []
-      let energy = 0n
+      const rows = await tx.any(`SELECT id,energy,message,signature FROM m3ter_payloads
+        WHERE m3ter_id=$1 AND NOT is_verified ORDER BY energy DESC FOR UPDATE`, [id])
       for (const row of rows) {
-        const next = nonce + ready.length + 1
-        let reason
-        if (Number(row.nonce) !== next) reason = 'nonce gap'
-        else {
-          try {
-            authenticate(row, key)
-            if (parseInt(row.message.slice(0, 8), 16) !== next ||
-                parseInt(row.message.slice(8), 16) !== Number(row.energy)) throw Error('fields')
-            energy += BigInt(row.energy)
-            if (account + energy / 1000n > (1n << 40n) - 1n) reason = 'account capacity exhausted'
-          } catch { reason = 'invalid signed action for current key' }
+        try {
+          const reading = decode({ m3ter_id: id, message: row.message + row.signature })
+          if (reading.energy !== BigInt(row.energy) || row.message !== reading.message ||
+              row.signature !== reading.signature) throw Error('fields')
+          authenticate(reading, key)
+        } catch {
+          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason='invalid signed register for current key',checked_at=now() WHERE id=$1", [row.id])
+          continue
         }
-        if (reason) {
-          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason=$2,checked_at=now() WHERE id=$1", [row.id, reason])
-          break
-        }
-        ready.push(row.id)
-      }
-      if (ready.length) {
-        await tx.none("UPDATE m3ter_payloads SET queue_status='ready',reason=NULL,checked_at=now() WHERE id=ANY($1::int[])", [ready])
-        selected += ready.length
+        await tx.none("UPDATE m3ter_payloads SET queue_status='ready',reason=NULL,checked_at=now() WHERE id=$1", [row.id])
+        selected++
+        break
       }
     }
     return selected
@@ -146,6 +131,27 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     const replacement = path.join(original, 'replacement')
     const retryPaid = ['paid-attempt.json', 'request.json', 'proof.bin', 'transaction.json'].some(file => has(replacement, file))
     const out = retryPaid ? replacement : original
+    // A direct submission can invalidate the exact old-word commitment.
+    // Wait for finality, and never abandon an already signed transaction.
+    if (has(out, 'proof.bin') && !has(out, 'transaction.json')) {
+      const input = read(out, 'input.json')
+      const snapshot = await chain.snapshot('finalized')
+      for (const update of read(out, 'transition.json').updates) {
+        for (let lane = 0; lane < 4; lane++) {
+          const id = Number(update.slot) * 4 + lane
+          const shift = BigInt(lane * 64)
+          const old = BigInt.asUintN(64, BigInt(update.old) >> shift)
+          const next = BigInt.asUintN(64, BigInt(update.new) >> shift)
+          const meter = await snapshot.meter(id)
+          if (meter.account > old || (next !== old && meter.key.toLowerCase() !== input.keys[update.slot][lane].toLowerCase() &&
+              (await (await chain.snapshot()).meter(id)).key.toLowerCase() !== input.keys[update.slot][lane].toLowerCase())) {
+            mark(original, 'superseded.json', { block: snapshot.block.hash, id, reason: 'finalized register or key changed' })
+            state.worker = 'proof superseded; rebuild on next check'
+            return
+          }
+        }
+      }
+    }
     if (['proof.bin', 'transaction.json'].some(file => has(out, file))) {
       state.worker = 'recovering saved proof or transaction'
       await runHost(out, 'recover')
@@ -169,8 +175,8 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     const snapshot = await chain.snapshot('finalized')
     let pending = false
     for (const [id, actions] of Object.entries(read(original, 'input.json').actions)) {
-      const { nonce } = await snapshot.meter(Number(id))
-      if (actions.some(action => parseInt(action.message.slice(0, 8), 16) > nonce)) pending = true
+      const { account } = await snapshot.meter(Number(id))
+      if (actions.some(action => BigInt('0x' + action.message.replace(/^0x/, '').slice(2)) > account)) pending = true
     }
     if (!pending) {
       mark(original, 'superseded.json', { requestId, block: snapshot.block.hash })

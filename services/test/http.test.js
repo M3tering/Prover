@@ -7,7 +7,7 @@ const { ingest } = require('../validation')
 test('HTTP acknowledges and filters individual payloads while retaining transport and outage errors', async () => {
   const secret = new Uint8Array(32).fill(46), key = Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
   function action(n) {
-    const bytes=Buffer.alloc(8);bytes.writeUInt32BE(n);bytes.writeUInt32BE(1000,4)
+    const bytes=Buffer.alloc(9);bytes.writeBigUInt64BE(BigInt(n),1)
     return {m3ter_id:7,message:bytes.toString('hex')+Buffer.from(ed25519.sign(bytes,secret)).toString('hex')}
   }
   const stored=new Map()
@@ -18,14 +18,14 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
       oneOrNone:async(_sql,args)=>{
         const id=args[0]+':'+args[1]
         if(stored.has(id))return null
-        stored.set(id,{message:args[3],signature:args[4]});return {id}
+        stored.set(id,{message:args[2],signature:args[3]});return {id}
       },
       one:async(_sql,args)=>stored.get(args[0]+':'+args[1])
     })
   }}
   const chain={snapshot:async()=>{
     if(unavailable)throw Error('private RPC error')
-    return {meter:async()=>({key,nonce:1})}
+    return {meter:async()=>({key,account:1n})}
   }}
   const app=createApp((body,source)=>{
     if(busy){const e=Error('ingestion busy; retry');e.status=429;throw e}
@@ -40,9 +40,9 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
   }
   try {
     const valid=action(2),tailed={...valid,message:valid.message+'ff'.repeat(500)}
-    const invalid={...action(3),message:action(3).message.slice(0,16)+'00'.repeat(64)+action(3).message}
+    const invalid={...action(3),message:action(3).message.slice(0,18)+'00'.repeat(64)+action(3).message}
     assert.deepEqual(await post([tailed,invalid,action(1)]),{status:202,body:{accepted:1,duplicates:0,discarded:2}})
-    assert.deepEqual(stored.get('7:2'),{message:valid.message.slice(0,16),signature:valid.message.slice(16)})
+    assert.deepEqual(stored.get('7:2'),{message:valid.message.slice(0,18),signature:valid.message.slice(18)})
     assert.deepEqual(await post(valid),{status:202,body:{accepted:0,duplicates:1,discarded:0}})
     assert.deepEqual(await post([]),{status:202,body:{accepted:0,duplicates:0,discarded:0}})
     assert.deepEqual(await post(null),{status:202,body:{accepted:0,duplicates:0,discarded:1}})

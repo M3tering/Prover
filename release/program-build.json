@@ -1,12 +1,7 @@
 {
-  "rollup_pr": "https://github.com/M3tering/Rollup/pull/1",
-  "prover_pr": "https://github.com/M3tering/Prover/pull/13",
-  "rollup_commit": "9c69f92507a3d46d3340c03aee56c87d9336bc62",
-  "prover_commit": "7c91cda9b03e29e3de11c83325a02df91ec34e5d",
-  "program_key": "0x00d7ccad99253ce7ee8b85917c04d23c3685645613492931c9ad82efecefe06d",
-  "elf_sha256": "1cdba7eb2eae2c6839ec69074a9053cbf0cce030cb16d60642e8122145a3fe12",
-  "cycles": 594770,
-  "pgu": 698633,
-  "solidity_tests": 22,
-  "rust_tests": 16
+  "program_key": "0x00519c7f493f07e9226f4a51a9763993f855541ed525f05d01f25b629a8f0d82",
+  "elf_sha256": "310d969c42305e108117289d6be3e584f61215f29f529d901bc2fba7392305a2",
+  "guest_commit": "9ee4b655c22ac51c70e225363fcc872cdec0380e",
+  "rollup_commit": "be961b5f48ee1a12c08325bb61f0b38254529cac",
+  "format": 0
 }

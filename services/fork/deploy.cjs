@@ -14,15 +14,15 @@ const { identity, exclusive, batchRoot } = require('./target.cjs')
 const { unresolved } = require('../proving/scheduler')
 const coder = AbiCoder.defaultAbiCoder()
 
-function nonces(records) {
+function registers(records) {
   const data = Buffer.from(getBytes(records)),
     meters = {}
   if (data.length % 36) throw Error('Invalid genesis records')
   for (let i = 0; i < data.length; i += 36) {
     const slot = data.readUInt32BE(i)
     for (let lane = 0; lane < 4; lane++) {
-      const nonce = data.readUIntBE(i + 4 + 8 * (3 - lane), 3)
-      if (nonce) meters[4 * slot + lane] = nonce
+      const total = data.readBigUInt64BE(i + 4 + 8 * (3 - lane))
+      if (total) meters[4 * slot + lane] = total.toString()
     }
   }
   return meters
@@ -171,16 +171,16 @@ async function advance(db, provider, manifest) {
       })
     )
       throw Error('Missing authenticated Forked receipt')
-    const meters = nonces(records)
+    const meters = registers(records)
     await session.tx(async (t) => {
       // Retain every signed message. Readings beyond the fork point must be
       // validated again against keys their owners register on the child.
       await t.none(
-        `UPDATE m3ter_payloads p SET is_verified = (nonce <= COALESCE(($1::jsonb ->> m3ter_id::text)::bigint,0)),
-        queue_status = CASE WHEN nonce <= COALESCE(($1::jsonb ->> m3ter_id::text)::bigint,0) THEN 'consumed' ELSE 'pending' END,
+        `UPDATE m3ter_payloads p SET is_verified = (energy <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0)),
+        queue_status = CASE WHEN energy <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN 'consumed' ELSE 'pending' END,
         reason=NULL, checked_at=NULL, inherited_from=CASE
-          WHEN nonce > COALESCE(($1::jsonb ->> m3ter_id::text)::bigint,0) THEN COALESCE(inherited_from,$2) END
-        WHERE NOT (is_verified AND nonce <= COALESCE(($1::jsonb ->> m3ter_id::text)::bigint,0))`,
+          WHEN energy > COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN COALESCE(inherited_from,$2) END
+        WHERE NOT (is_verified AND energy <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0))`,
         [JSON.stringify(meters), f.parent]
       )
       await t.one('UPDATE node_identity SET rollup=$1 WHERE singleton AND rollup=$2 RETURNING rollup', [
@@ -194,4 +194,4 @@ async function advance(db, provider, manifest) {
     })
   })
 }
-module.exports = { nonces, fresh, preflight, stage, advance }
+module.exports = { registers, fresh, preflight, stage, advance }

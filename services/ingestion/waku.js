@@ -5,15 +5,15 @@ const defaultTopic = '/m3tering/1/actions/raw'
 
 function decodeBatch(message, topic) {
   if (message?.contentTopic !== topic || typeof message.payload !== 'string') return []
-  // Eight bytes for one meter ID, followed by up to 100 signed 72-byte actions.
-  if (message.payload.length > 9612) return []
+  // Eight bytes for one meter ID, followed by up to 100 signed 73-byte actions.
+  if (message.payload.length > 9744) return []
   const bytes = Buffer.from(message.payload, 'base64')
-  if (bytes.toString('base64') !== message.payload || bytes.length < 80 || (bytes.length - 8) % 72) return []
+  if (bytes.toString('base64') !== message.payload || bytes.length < 81 || (bytes.length - 8) % 73) return []
   const id = bytes.readBigUInt64BE()
   if (id > 0x3ffffffffn) return []
   const actions = []
-  for (let offset = 8; offset < bytes.length; offset += 72) {
-    actions.push({ m3ter_id: Number(id), message: bytes.toString('hex', offset, offset + 72) })
+  for (let offset = 8; offset < bytes.length; offset += 73) {
+    actions.push({ m3ter_id: Number(id), message: bytes.toString('hex', offset, offset + 73) })
   }
   return actions
 }

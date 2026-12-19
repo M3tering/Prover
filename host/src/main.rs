@@ -132,7 +132,7 @@ async fn actions() -> Result<BTreeMap<u64, Vec<SignedAction>>> {
         }
     });
     let limit = i64::try_from(env_u64("MAX_ACTIONS", 10_000)?)?;
-    let rows=client.query("SELECT m3ter_id,message,signature FROM m3ter_payloads WHERE is_verified = false AND queue_status = 'ready' ORDER BY m3ter_id,nonce,id LIMIT $1",&[&limit]).await?;
+    let rows=client.query("SELECT m3ter_id,message,signature FROM m3ter_payloads WHERE is_verified = false AND queue_status = 'ready' ORDER BY m3ter_id,energy DESC,id LIMIT $1",&[&limit]).await?;
     let mut result = BTreeMap::<u64, Vec<SignedAction>>::new();
     for row in rows {
         let id: i64 = row.get(0);
@@ -829,11 +829,11 @@ async fn reconcile(input: &Input, t: &Transition) -> Result<()> {
         let Some(update) = t.updates.iter().find(|u| u.slot == id / 4) else {
             continue;
         };
-        let (_, nonce) = transition::unpack(update.new, id % 4);
+        let account = transition::unpack(update.new, id % 4);
         for action in actions {
-            let bytes = hex::decode(action.message.strip_prefix("0x").unwrap_or(&action.message))?;
-            ensure!(bytes.len() == 8, "invalid signed message");
-            if u32::from_be_bytes(bytes[..4].try_into()?) <= nonce {
+            if m3tering_protocol::accounting::total(&action.message).map_err(|e| anyhow!(e))?
+                <= account
+            {
                 let id = i64::try_from(*id)?;
                 transaction.execute("UPDATE m3ter_payloads SET is_verified=true WHERE m3ter_id=$1 AND message=$2 AND signature=$3 AND is_verified=false",&[&id,&action.message,&action.signature]).await?;
             }

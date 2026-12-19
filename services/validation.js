@@ -2,6 +2,7 @@
 const { ed25519 } = require('@noble/curves/ed25519')
 const { Interface } = require('ethers')
 const abi = new Interface([
+  'function FORMAT() view returns (uint8)',
   'function publicKey(uint64) view returns (bytes32)',
   'function words(uint256) view returns (uint256)',
   'function wordCount() view returns (uint256)'
@@ -17,16 +18,15 @@ function decode(item) {
   if (!item || !Number.isSafeInteger(item.m3ter_id) || item.m3ter_id < 0 || item.m3ter_id > 17179869183) {
     throw new InvalidPayload('m3ter_id must be an integer in 0..17179869183')
   }
-  // Only the signed 8-byte message and its 64-byte signature enter validation/storage.
+  // Only the signed 9-byte message and its 64-byte signature enter validation/storage.
   // Ignore the suffix entirely, including data that is not hexadecimal.
   const raw = item.message
   const start = typeof raw === 'string' && raw.slice(0, 2).toLowerCase() === '0x' ? 2 : 0
-  const packed = hex(typeof raw === 'string' ? raw.slice(start, start + 144) : raw, 72)
+  const packed = hex(typeof raw === 'string' ? raw.slice(start, start + 146) : raw, 73)
   const bytes = Buffer.from(packed, 'hex')
-  const nonce = bytes.readUInt32BE(0)
-  if (nonce < 1 || nonce > 16777215) throw new InvalidPayload('nonce must be in 1..16777215')
-  return { m3ter_id: item.m3ter_id, nonce, energy: bytes.readUInt32BE(4),
-    message: packed.slice(0, 16), signature: packed.slice(16) }
+  if (bytes[0] !== 0) throw new InvalidPayload('unknown signed format')
+  return { m3ter_id: item.m3ter_id, energy: bytes.readBigUInt64BE(1),
+    message: packed.slice(0, 18), signature: packed.slice(18) }
 }
 function authenticate(action, key) {
   const raw = hex(key, 32)
@@ -57,6 +57,7 @@ class Chain {
     if (BigInt(await this.rpc('eth_chainId', [])) !== BigInt(this.chainId)) throw new Error('wrong Ethereum chain')
     const block = await this.rpc('eth_getBlockByNumber', [finality, false])
     const tag = { blockHash: block.hash, requireCanonical: true }
+    if (await this.view('FORMAT', [], tag) !== 0n) throw new Error('incompatible Rollup format')
     const count = await this.view('wordCount', [], tag)
     const words = new Map(), keys = new Map()
     return { block, meter: async id => {
@@ -64,7 +65,7 @@ class Chain {
       if (!words.has(slot)) words.set(slot, BigInt(slot) < count ? await this.view('words', [slot], tag) : 0n)
       if (!keys.has(id)) keys.set(id, await this.view('publicKey', [id], tag))
       const pair = words.get(slot) >> BigInt(64 * (id % 4))
-      return { key: keys.get(id), account: pair & ((1n << 40n) - 1n), nonce: Number((pair >> 40n) & 0xffffffn) }
+      return { key: keys.get(id), account: BigInt.asUintN(64, pair) }
     } }
   }
 }
@@ -84,34 +85,32 @@ async function ingest(db, chain, items, source, max = 1000) {
   const snapshot = await chain.snapshot()
   for (const action of actions) {
     const state = await snapshot.meter(action.m3ter_id)
-    if (action.nonce <= state.nonce) { counts.discarded++; continue }
+    if (action.energy <= state.account) { counts.discarded++; continue }
     try { authenticate(action, state.key) }
     catch (error) { if (!(error instanceof InvalidPayload)) throw error; counts.discarded++; continue }
     valid.push({ ...action, key: state.key })
   }
   if (!valid.length) return counts
   // Acquire unique-index locks in a consistent order across concurrent requests.
-  // Stable sorting preserves first-valid-wins for conflicting entries in a batch.
-  valid.sort((a,b) => a.m3ter_id - b.m3ter_id || a.nonce - b.nonce)
+  valid.sort((a,b) => a.m3ter_id - b.m3ter_id || (a.energy < b.energy ? -1 : a.energy > b.energy ? 1 : 0))
   return db.tx(async tx => {
     for (const action of valid) {
       const row = await tx.oneOrNone(`INSERT INTO m3ter_payloads
-        (m3ter_id,nonce,energy,message,signature,is_verified,source,queue_status)
-        VALUES ($1,$2,$3,$4,$5,false,$6,'pending') ON CONFLICT (m3ter_id,nonce) DO NOTHING RETURNING id`,
-      [action.m3ter_id, action.nonce, action.energy, action.message, action.signature, source])
+        (m3ter_id,energy,message,signature,is_verified,source,queue_status)
+        VALUES ($1,$2,$3,$4,false,$5,'pending') ON CONFLICT (m3ter_id,energy) DO NOTHING RETURNING id`,
+      [action.m3ter_id, action.energy.toString(), action.message, action.signature, source])
       if (row) counts.accepted++
       else {
-        const prior = await tx.one('SELECT * FROM m3ter_payloads WHERE m3ter_id=$1 AND nonce=$2 FOR UPDATE', [action.m3ter_id, action.nonce])
+        const prior = await tx.one('SELECT * FROM m3ter_payloads WHERE m3ter_id=$1 AND energy=$2 FOR UPDATE', [action.m3ter_id, action.energy.toString()])
         if (prior.message === action.message && prior.signature === action.signature) counts.duplicates++
-        else if (prior.inherited_from && !prior.is_verified) {
-          // A retained parent signature must not reserve this nonce against
-          // a different key registered on the child. Keep the displaced bytes.
-          try { authenticate(prior, action.key); counts.discarded++; continue }
+        else if (!prior.is_verified) {
+          // A rotated key can authenticate the same register as the previous key.
+          try { authenticate(prior, action.key); counts.duplicates++; continue }
           catch (error) { if (!(error instanceof InvalidPayload)) throw error }
-          await tx.none('INSERT INTO displaced_fork_payloads(parent,payload) SELECT inherited_from,to_jsonb(p) FROM m3ter_payloads p WHERE id=$1',prior.id)
-          await tx.none(`UPDATE m3ter_payloads SET message=$2,signature=$3,energy=$4,source=$5,
+          if (prior.inherited_from) await tx.none('INSERT INTO displaced_fork_payloads(parent,payload) SELECT inherited_from,to_jsonb(p) FROM m3ter_payloads p WHERE id=$1',prior.id)
+          await tx.none(`UPDATE m3ter_payloads SET message=$2,signature=$3,source=$4,
             inherited_from=NULL,queue_status='pending',reason=NULL,checked_at=NULL,created_at=now() WHERE id=$1`,
-            [prior.id,action.message,action.signature,action.energy,source])
+            [prior.id,action.message,action.signature,source])
           counts.accepted++
         } else counts.discarded++
       }

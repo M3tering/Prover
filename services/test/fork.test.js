@@ -4,7 +4,7 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const { Wallet, Interface, Transaction, getAddress, id } = require('ethers')
-const { nonces, stage, advance } = require('../fork/deploy.cjs')
+const { registers, stage, advance } = require('../fork/deploy.cjs')
 const { identity, withActive, exclusive, batchRoot } = require('../fork/target.cjs')
 const { discover } = require('../fork/snapshot.cjs')
 
@@ -26,7 +26,9 @@ test('discover keys and occupied words, including inherited words without a regi
       ]
     }
   }
-  assert.deepEqual(await discover(rpc, Wallet.createRandom().address, 11), [32, 7])
+  const keys = new Set()
+  assert.deepEqual(await discover(rpc, Wallet.createRandom().address, 11, keys), [32, 7])
+  assert.deepEqual([...keys], [id('key')])
 })
 test(
   'journal resumes the same transaction, activates after finality, and rolls back a failed cutover',
@@ -63,8 +65,8 @@ test(
       included = id('included')
     const data = Buffer.alloc(36)
     data.writeUInt32BE(8)
-    data.writeUIntBE(20, 28, 3)
-    data.writeUIntBE(99, 20, 3)
+    data.writeBigUInt64BE(20n, 28)
+    data.writeBigUInt64BE(99n, 20)
     const snap = {
       chainId: '11155111',
       parent,
@@ -73,7 +75,7 @@ test(
       blockHash: hash,
       records: '0x' + data.toString('hex')
     }
-    assert.deepEqual(nonces(snap.records), { 32: 20, 33: 99 })
+    assert.deepEqual(registers(snap.records), { 32: '20', 33: '99' })
     let receipt = null,
       finalized = 101,
       seen = []
@@ -98,7 +100,7 @@ test(
       await db.task((c) => new MigrationManager(c, path.join(__dirname, '../db/migrations')).runMigrations())
       await db.none("INSERT INTO node_identity VALUES(true,'11155111',$1,$1)", parent)
       await db.none(
-        "INSERT INTO m3ter_payloads(m3ter_id,nonce,energy,message,signature,is_verified) VALUES(32,20,1,'a','b',false),(32,21,1,'c','d',true)"
+        "INSERT INTO m3ter_payloads(m3ter_id,energy,message,signature,is_verified) VALUES(32,20,'a','b',false),(32,21,'c','d',true)"
       )
       await withActive(db, async () => assert.equal(await exclusive(db, async () => assert.fail()), false))
       assert.ok(await stage(db, rpc, manifest, 'fork', snap, '0x11'))
@@ -128,7 +130,7 @@ test(
       )
       await assert.rejects(advance(db, rpc, manifest))
       assert.deepEqual(
-        await db.map('SELECT is_verified FROM m3ter_payloads ORDER BY nonce', [], (r) => r.is_verified),
+        await db.map('SELECT is_verified FROM m3ter_payloads ORDER BY energy', [], (r) => r.is_verified),
         [false, true]
       )
       await db.none('ALTER TABLE node_identity DROP CONSTRAINT force_rollback')
@@ -139,7 +141,7 @@ test(
         assert.equal(batchRoot(row), path.join(root, 'forks', f.child))
       })
       assert.deepEqual(
-        await db.map('SELECT is_verified FROM m3ter_payloads ORDER BY nonce', [], (r) => r.is_verified),
+        await db.map('SELECT is_verified FROM m3ter_payloads ORDER BY energy', [], (r) => r.is_verified),
         [true, false]
       )
       assert.equal((await db.one('SELECT status FROM rollup_forks')).status, 'active')
@@ -147,10 +149,10 @@ test(
       const { ed25519 } = require('@noble/curves/ed25519')
       const secret = new Uint8Array(32).fill(41)
       const key = Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
-      const message = '0000001500000100'
+      const message = '000000000000000015'
       const signature = Buffer.from(ed25519.sign(message, secret)).toString('hex')
       const input = { m3ter_id: 32, message: message + signature }
-      const chain = { snapshot: async () => ({ meter: async () => ({ key, nonce: 20 }) }) }
+      const chain = { snapshot: async () => ({ meter: async () => ({ key, account: 20n }) }) }
       assert.equal((await ingest(db, chain, input, 'https')).accepted, 1)
       assert.equal((await ingest(db, chain, input, 'https')).duplicates, 1)
       const displaced = await db.one('SELECT parent,payload FROM displaced_fork_payloads')

@@ -8,34 +8,35 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
   await db.task(c=>new MigrationManager(c,require('path').join(__dirname,'../db/migrations')).runMigrations())
   await db.none('TRUNCATE m3ter_payloads')
   const secret=new Uint8Array(32).fill(45),key=Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
-  function action(n,energy=1000){const b=Buffer.alloc(8);b.writeUInt32BE(n);b.writeUInt32BE(energy,4);return {m3ter_id:7,message:b.toString('hex')+Buffer.from(ed25519.sign(b,secret)).toString('hex')}}
-  const chain={snapshot:async()=>({meter:async()=>({key,nonce:0})})}
+  function action(n) {
+    const b=Buffer.alloc(9); b.writeBigUInt64BE(BigInt(n),1)
+    return {m3ter_id:7,message:b.toString('hex')+Buffer.from(ed25519.sign(b,secret)).toString('hex')}
+  }
+  const chain={snapshot:async()=>({meter:async()=>({key,account:0n})})}
   const results=await Promise.all([ingest(db,chain,[action(1)],'https'),ingest(db,chain,[action(1)],'streamr')])
   assert.equal(results.reduce((s,r)=>s+r.accepted,0),1)
   assert.equal(results.reduce((s,r)=>s+r.duplicates,0),1)
   assert.equal((await db.one('SELECT count(*)::integer AS n FROM m3ter_payloads')).n,1)
-  assert.deepEqual(await ingest(db,chain,[action(2),action(1,2000)],'https'),{accepted:1,duplicates:0,discarded:1})
-  const invalid=action(3);invalid.message=invalid.message.slice(0,16)+'00'.repeat(64)
+  const max=(1n<<64n)-1n
+  const invalid=action(3);invalid.message=invalid.message.slice(0,18)+'00'.repeat(64)
   const tailed={...action(3),message:'0x'+action(3).message+'extra bytes are ignored'}
-  assert.deepEqual(await ingest(db,chain,[invalid,tailed,action(3),action(3,2000),null,{m3ter_id:7,message:'00'}],'streamr'),{accepted:1,duplicates:1,discarded:4})
-  const rows=await db.any('SELECT nonce,energy,message,signature FROM m3ter_payloads ORDER BY nonce')
-  assert.equal(rows.length,3)
-  for(const row of rows){
-   assert.equal(row.message,action(row.nonce).message.slice(0,16))
-   assert.equal(row.signature,action(row.nonce).message.slice(16))
-   assert.equal(Number(row.energy),1000)
-  }
-  const consumed={snapshot:async()=>({meter:async()=>({key,nonce:3})})}
-  assert.deepEqual(await ingest(db,consumed,[action(1),action(4)],'https'),{accepted:1,duplicates:0,discarded:1})
-  const conflict=await Promise.all([ingest(db,chain,[action(5,1000)],'https'),ingest(db,chain,[action(5,2000)],'https')])
-  assert.equal(conflict.reduce((s,r)=>s+r.accepted,0),1)
-  assert.equal(conflict.reduce((s,r)=>s+r.discarded,0),1)
-  // A DB outage must roll back the whole transaction and propagate for retry.
+  assert.deepEqual(await ingest(db,chain,[action(max),invalid,tailed,action(3),null,{m3ter_id:7,message:'00'}],'streamr'),{accepted:2,duplicates:1,discarded:3})
+  const rows=await db.any('SELECT energy,message,signature FROM m3ter_payloads ORDER BY energy')
+  assert.deepEqual(rows.map(r=>BigInt(r.energy)),[1n,3n,max])
+  for(const row of rows) assert.equal(row.message+row.signature,action(row.energy).message)
+  const {prepare}=require('../proving/scheduler')
+  assert.equal(await prepare(db,chain,10),1)
+  assert.equal((await db.one("SELECT energy FROM m3ter_payloads WHERE queue_status='ready'")).energy,max.toString())
+  const consumed={snapshot:async()=>({meter:async()=>({key,account:max})})}
+  assert.equal(await prepare(db,consumed,10),0)
+  assert.equal((await db.one("SELECT count(*)::int AS n FROM m3ter_payloads WHERE NOT is_verified")).n,0)
+  assert.equal((await ingest(db,consumed,[action(4)],'https')).discarded,1)
+  // A DB outage must roll back the whole transaction.
   const failingDb={tx:callback=>db.tx(tx=>callback({one:tx.one.bind(tx),oneOrNone:async(sql,args)=>{
-   if(args[1]===7)throw Error('simulated database failure')
+   if(Number(args[1])===7)throw Error('simulated database failure')
    return tx.oneOrNone(sql,args)
   }}))}
   await assert.rejects(ingest(failingDb,chain,[action(6),action(7)],'https'),/simulated database failure/)
-  assert.equal((await db.one('SELECT count(*)::integer AS n FROM m3ter_payloads')).n,5)
+  assert.equal((await db.one('SELECT count(*)::integer AS n FROM m3ter_payloads')).n,3)
  } finally {pgp.end()}
 })

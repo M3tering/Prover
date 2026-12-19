@@ -33,7 +33,7 @@ test('one replacement across restarts, including lost responses and a second pro
   save(original,'paid-attempt.json',{})
   save(original,'request.json',{request_id:requestId})
   save(original,'transition.json',{public_values:publicValues})
-  save(original,'input.json',{actions:{32:[{message:'0000000100001234'}]}})
+  save(original,'input.json',{actions:{32:[{message:'000000000100001234'}]}})
   const binary = path.join(temp,'host')
   fs.writeFileSync(binary, `#!/usr/bin/env node
 const fs=require('fs'),p=require('path'),out=process.env.OUTPUT_DIR;
@@ -47,7 +47,7 @@ process.exit(1)
   t.after(()=>{for(const [k,v] of Object.entries(before)) { if(v===undefined)delete process.env[k];else process.env[k]=v }
     fs.rmSync(temp,{recursive:true,force:true})})
   const db = {any:async()=>[], one:async()=>({count:1})}
-  const chain = {snapshot:async()=>({meter:async()=>({nonce:0})})}
+  const chain = {snapshot:async()=>({meter:async()=>({account:0n})})}
   async function boot(lookup,expected) {
     const state = {}
     const worker = startWorker(db,chain,state,lookup)
@@ -86,4 +86,29 @@ test('restart honors the completed batch interval while a paid attempt recovers 
   fs.mkdirSync(path.join(root, 'unresolved'))
   fs.writeFileSync(path.join(root, 'unresolved', 'paid-attempt.json'), '{}')
   assert.equal(firstCheckAt(root, 86400, now), now)
+})
+
+test('a finalized direct update supersedes an unsubmitted proof for the same word', async t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(),'register-race-'))
+  const root = path.join(temp,'batches'), batch = path.join(root,'original')
+  fs.mkdirSync(batch,{recursive:true})
+  const save = (name, value) => fs.writeFileSync(path.join(batch,name),JSON.stringify(value))
+  save('paid-attempt.json',{})
+  save('proof.bin',{})
+  save('input.json',{keys:{0:['0xa']}})
+  save('transition.json',{updates:[{slot:0,old:'0x0',new:'0x1'}]})
+  const before = process.env.PROVING_ENABLED, oldDir = process.env.BATCH_DIR; process.env.BATCH_DIR=root
+  process.env.PROVING_ENABLED='true'
+  const chain={snapshot:async()=>({block:{hash:'0xabc'},meter:async()=>({key:'0xa',account:2n})})}
+  const worker=startWorker({},chain,{},undefined,undefined,root)
+  t.after(async()=>{
+    await worker.stop()
+    if(oldDir===undefined) delete process.env.BATCH_DIR; else process.env.BATCH_DIR=oldDir
+    if(before===undefined) delete process.env.PROVING_ENABLED
+    else process.env.PROVING_ENABLED=before
+    fs.rmSync(temp,{recursive:true,force:true})
+  })
+  for(let i=0;i<100 && unresolved(root).length;i++) await new Promise(resolve=>setTimeout(resolve,50))
+  assert.deepEqual(unresolved(root),[])
+  assert.equal(JSON.parse(fs.readFileSync(path.join(batch,'superseded.json'))).id,0)
 })

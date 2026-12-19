@@ -1,22 +1,23 @@
-# M3tering Prover
+# 🧮 M3tering Prover · Dénoncer
 
-The M3tering Prover lets Ethereum contracts read how much energy a meter has recorded. A meter signs each reading. The prover collects those readings and submits one update covering many of them. The [Rollup contract](https://github.com/M3tering/Rollup/tree/propter-polar-bear) accepts the update after verifying a cryptographic proof that the readings were signed by the registered meters and counted in order.
+The prover verifies Ed25519 signatures over cumulative energy registers and commits the greatest authenticated total for each meter to the [Rollup](https://github.com/M3tering/Rollup/tree/denoncer). The SP1 guest checks each changed lane. An untrusted host cannot manufacture energy by repeating a reading.
 
-## Follow a reading
+## How a register advances
 
-1. **The meter signs.** Its owner registers an Ed25519 public key on the Rollup. Each reading contains the energy measured since the preceding reading, in milliwatt-hours (mWh), and a sequence number called a *nonce*. A new meter starts at nonce 1.
-2. **The API queues it.** Readings arrive over HTTP, Streamr or optional Waku. The API checks the signature against the meter's registered key and stores the reading in PostgreSQL. If readings 1 and 3 arrive together, the worker can include 1 immediately. Reading 3 waits for 2. Sending an identical reading twice cannot increase the meter's balance twice.
-3. **The worker proves a batch.** The worker reads the current meter state from Ethereum and selects consecutive readings that fit its proving and transaction budgets. It runs the accounting program locally, then asks the SP1 prover network to produce a proof of that computation.
-4. **The Rollup records the result.** The worker submits the proof and updated storage words to Ethereum. The Rollup checks the proof against its current state and signing keys. After a successful commit, other contracts can read each meter's cumulative watt-hours (Wh) and latest nonce.
+Format zero signs exactly nine bytes. Sign the byte `00` and the unsigned big-endian uint64 cumulative total in milliwatt-hours. The prefix is part of the signature. Later formats use different prefixes. The meter ID, transport and optional extensions are outside the signed bytes. Each meter needs a dedicated key tied to its ID in the Rollup. See the [test vector](fixtures/register.json).
 
-Accounting rounds once **per meter, per commit**. For example, two readings of 600 mWh in the same commit add 1 Wh and advance the nonce twice. If the worker includes them in separate commits, each rounds down to 0 Wh. This rule matters when changing how the worker groups readings.
+For example, readings of 600, 1250, 900 and 1250 mWh settle to 1250 mWh in any order. No intermediate evidence or rounding is required. Hardware must persist its cumulative register across reboots. An erroneously signed high total cannot be rolled back through normal submissions.
+
+The intake API authenticates readings before storage. PostgreSQL uses exact decimal integers to preserve the entire uint64 range. The scheduler checks keys again, selects one maximum per meter and applies the proving and transaction budgets. A cold node needs only the current Rollup and a rebroadcast reading. The worker runs the SP1 guest locally before requesting a network proof.
+
+Anyone can also call `submitReading(id,message,r,s)` directly. A concurrent change to a word invalidates a batch based on its previous value. A saved proof with no signed transaction can be superseded once a conflicting update is finalized. Signed transactions retain the normal recovery safeguards.
 
 ## Start contributing
 
-The accounting tests exercise signatures, nonce ordering, and energy conversion locally. You can run them without a wallet, a database, or SP1 credits. With the Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), run these commands from a new checkout:
+The accounting tests exercise signatures, reordering, duplicates and exact mWh totals locally. You can run them without a wallet, a database, or SP1 credits. With the Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), run these commands from a new checkout:
 
 ```sh
-git clone --branch propter-polar-bear https://github.com/M3tering/Prover.git
+git clone --branch denoncer https://github.com/M3tering/Prover.git
 cd Prover
 cargo test --locked -p m3tering-protocol
 ```
@@ -32,10 +33,13 @@ For API or worker changes, use Node.js 24 and run `npm ci --prefix services`, th
 
 ## Run a node
 
+Use a fresh database, proofs volume and compatible format-zero Rollup. Never reuse the previous deployment's packed state or queue. Build these branch images with `./node build` before starting unless you have published matching images yourself.
+
 From the repository root, use Docker with Compose. Setup asks for a Sepolia RPC URL, a deployed Rollup address, wallet credentials, and the optional action intake settings. Choose **no** when asked to enable paid proving if you only want to receive and inspect readings.
 
 ```sh
 ./node setup
+./node build
 ./node start
 ./node status
 docker compose exec -T api node -e 'fetch("http://127.0.0.1:3000/health").then(r => r.json()).then(console.log)'
@@ -57,10 +61,10 @@ For a gossip-only prover, leave `HTTP_PORT` blank. The API omits `POST /batch-pa
 
 ### Send a reading
 
-The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first submission. Send a JSON object with a numeric `m3ter_id` and a hex string named `message`. To construct that string, encode the nonce and mWh as two unsigned, four-byte big-endian integers, sign those eight raw bytes, and append the 64-byte signature. For nonce 1 and 600 mWh the signed bytes are `0000000100000258`.
+The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first submission. Send a JSON object with a numeric `m3ter_id` and a hex string named `message`. This adapter concatenates the nine signed bytes and 64 signature bytes, ignoring any suffix. For a cumulative 600 mWh, sign the raw bytes represented by `000000000000000258`.
 
 ```json
-{"m3ter_id": 7, "message": "0000000100000258<replace with 128 hex characters of signature>"}
+{"m3ter_id": 7, "message": "000000000000000258<replace with 128 hex characters of signature>"}
 ```
 
 With `HTTP_PORT=19000`, save the signed object as `reading.json` and post it to the local node:
@@ -72,7 +76,7 @@ curl -sS -H 'Content-Type: application/json' --data-binary @reading.json \
 
 The endpoint also accepts an array. A `202` response reports how many entries were `accepted`, `duplicates`, or `discarded`. Accepted readings are queued for proving. For public HTTPS, put a TLS proxy in front of the local endpoint. See the [nginx example](ops/test-prover.nginx.conf).
 
-Use `./node gaps` to see which readings are pending and whether any nonces are missing. Use `./node logs worker` to follow a batch. The worker resumes saved proof requests after interruptions. If SP1 confirms that execution succeeded but proving failed, the worker can buy one replacement after rechecking the readings. If recovery needs operator review, `./node status` identifies the attempt. Back up PostgreSQL with `./node backup` and preserve the Docker `proofs` volume alongside it.
+Use `./node pending` to compare queued readings with current registers. Use `./node logs worker` to follow a batch. The worker resumes saved proof requests after interruptions. If SP1 confirms that execution succeeded but proving failed, the worker can buy one replacement after rechecking the readings. If recovery needs operator review, `./node status` identifies the attempt. Back up PostgreSQL with `./node backup` and preserve the Docker `proofs` volume alongside it.
 
 The Streamr subscriber processes one message at a time. A transient validation-service failure gets two short retries before the subscriber advances. The next publisher rebroadcast covers longer outages.
 
@@ -87,15 +91,15 @@ Use a name to identify the fork. The first command captures the active parent’
 
 You can run just the second command. To export a proof and constructor inputs without switching the node, use `./node fork december --prove`. The worker’s proofs volume stores `snapshot.json`, `witness.rlp`, `proof.hex` and the SP1 request under `/data/forks/december/`. Reuse the same name to resume. To pick an earlier finalized block, supply `--block NUMBER` on the first invocation. On a pruned endpoint, the CLI tries IDs from the local queue and a bounded scan. If the root check fails, use a new name and supply candidate meter IDs as `--ids '[4,8,32,33]'`. Include every registered key and at least one ID per occupied word. The guest recomputes the complete parent storage root, so omitted data fails verification. The default snapshot uses a finalized block. On a head-only proof provider, the CLI captures the numbered head and waits for that exact block to finalize before requesting a paid proof. Set `FORK_RPC_URL` to an archive endpoint on the same chain for older blocks. The deployment RPC must support gas estimation with state overrides. Explicit `--prove` and `--broadcast` commands authorize a genesis proof purchase independently of the scheduler and honor its configured SP1 spending limits. The worker image includes the genesis ELF and matching contract creation bytecode.
 
-**Cutover.** Normal batches can continue on the parent while genesis is being proved. Before deployment, the command waits for active node work and checks for unresolved paid parent batches. It checks gas and balances, journals one signed Ethereum transaction in PostgreSQL, and pauses parent submissions. Once the canonical creation receipt is finalized and its fork event matches, a single database transaction switches the active address and reclassifies queued readings against the imported nonces. The worker and ingestion API resolve that address automatically, including after restarts. A reverted deployment keeps the parent active. If the CLI disconnects after journaling, the worker resumes the same signed transaction. Back up the database and proofs volume together.
+**Cutover.** Normal batches can continue on the parent while genesis is being proved. Before deployment, the command waits for active node work and checks for unresolved paid parent batches. It checks gas and balances, journals one signed Ethereum transaction in PostgreSQL, and pauses parent submissions. Once the canonical creation receipt is finalized and its fork event matches, a single database transaction switches the active address and reclassifies queued readings against the imported totals. The worker and ingestion API resolve that address automatically, including after restarts. A reverted deployment keeps the parent active. If the CLI disconnects after journaling, the worker resumes the same signed transaction. Back up the database and proofs volume together.
 
-Owners must register their keys on the child before that meter’s readings can advance. Retained readings newer than the snapshot are rechecked against those keys. If a carried reading conflicts with a new reading at the same nonce, the valid signature under the child’s key wins. A displaced parent reading is archived. Readings already counted at genesis stay consumed. Existing proof archives stay associated with the parent. The node’s switch is local; other nodes and applications choose their own canonical address. The constructor imports all nonzero words in one creation transaction and needs the parent block within Ethereum’s block-hash history when the transaction lands.
+Owners must register their keys on the child before that meter’s readings can advance. Retained readings newer than the snapshot are rechecked against those keys. If a carried reading conflicts with a new reading at the same total, the valid signature under the child’s key wins. A displaced parent reading is archived. Readings already counted at genesis stay consumed. Existing proof archives stay associated with the parent. The node’s switch is local; other nodes and applications choose their own canonical address. The constructor imports all nonzero words in one creation transaction and needs the parent block within Ethereum’s block-hash history when the transaction lands.
 
 The release manifest in `release/fork-rollup.json` pins the Rollup source revision and genesis verification key. Contributors can rebuild the guest using `./genesis/build-guest` with SP1 v6.3.1 and compare it with `release/genesis.elf`.
 
 ## Read the on-chain state
 
-The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The low 40 bits hold cumulative Wh and the high 24 bits hold the nonce.
+The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The entire lane stores mWh. The contract also exposes `account(id)`.
 
 Each commit supplies the changed words in ascending slot order. Each record contains a four-byte slot number followed by its full 32-byte replacement, both big-endian. The proof binds the chain, Rollup address, old and new words, and keys used for the update. A successful commit emits the same records in `StateCommitted(bytes updates)`. The [encoding fixture](fixtures/encoding.json) gives a worked input for testing decoders.
 
@@ -107,4 +111,4 @@ Each prover may run its own Logos Delivery v0.41.1 Edge client and use public Fi
 logosdeliverynode --entry-layer=messaging --mode=Edge --preset=logos.test --reliability=false --rest=true --rest-address=127.0.0.1 --rest-port=8645
 ```
 
-The example binds REST for a client running alongside the API in the same network namespace. Set `WAKU_CONTENT_TOPIC` consistently for the deployment (default `/m3tering/1/actions/raw`). Each message contains an eight-byte big-endian meter ID followed by up to 100 signed 72-byte actions for that meter. The API applies its normal signature, nonce, and uniqueness checks, including on rebroadcast. The Sepolia deployment uses the public `logos.test` preset on both ends. After processing a Waku batch, `GET /health` includes `wakuLastIngest` with its UTC time, Waku message hash, meter ID and counts of new, duplicate and discarded actions for the latest ingestion chunk. This field resets when the API restarts. The API reports its Waku state in `/health` and retries local edge failures independently of HTTPS and Streamr. A configured topic requires available Filter service peers. Publishers retain and resend pending actions until the finalized Rollup nonce advances. [Logos Delivery release](https://github.com/logos-messaging/logos-delivery/releases/tag/v0.41.1)
+The example binds REST for a client running alongside the API in the same network namespace. Set `WAKU_CONTENT_TOPIC` consistently for the deployment (default `/m3tering/1/actions/raw`). Each message contains an eight-byte big-endian meter ID followed by up to 100 signed 73-byte readings for that meter. The API applies its normal signature, cumulative total, and uniqueness checks, including on rebroadcast. The Sepolia deployment uses the public `logos.test` preset on both ends. After processing a Waku batch, `GET /health` includes `wakuLastIngest` with its UTC time, Waku message hash, meter ID and counts of new, duplicate and discarded actions for the latest ingestion chunk. This field resets when the API restarts. The API reports its Waku state in `/health` and retries local edge failures independently of HTTPS and Streamr. A configured topic requires available Filter service peers. Publishers retain and resend pending actions until the finalized Rollup register advances. [Logos Delivery release](https://github.com/logos-messaging/logos-delivery/releases/tag/v0.41.1)

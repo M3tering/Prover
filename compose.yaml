@@ -1,7 +1,7 @@
-name: m3tering
+name: m3tering-denoncer
 x-node: &node
   platform: linux/amd64
-  image: ${PROVER_IMAGE:-ghcr.io/m3tering/prover:propter-polar-bear}
+  image: ${PROVER_IMAGE:-ghcr.io/m3tering/prover:denoncer}
   build: {context: ., target: worker}
   restart: unless-stopped
   init: true
@@ -33,7 +33,7 @@ services:
   init-data:
     <<: *node
     restart: 'no'
-    image: ${API_IMAGE:-ghcr.io/m3tering/prover:propter-polar-bear-api}
+    image: ${API_IMAGE:-ghcr.io/m3tering/prover:denoncer-api}
     build: {context: ., target: api}
     user: root
     cap_drop: []
@@ -42,7 +42,7 @@ services:
   api:
     <<: *node
     mem_limit: ${API_MEMORY:-512m}
-    image: ${API_IMAGE:-ghcr.io/m3tering/prover:propter-polar-bear-api}
+    image: ${API_IMAGE:-ghcr.io/m3tering/prover:denoncer-api}
     build: {context: ., target: api}
     # Without a configured host port, only the internal loopback health listener runs.
     ports: ['127.0.0.1:${HTTP_PORT:-0}:3000']
