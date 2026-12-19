@@ -25,15 +25,13 @@ pub struct Transition {
     pub updates: Vec<Update>,
     pub payload: Vec<u8>,
 }
-pub fn unpack(word: U256, pair: u64) -> (u64, u32) {
-    assert!(pair < 4);
-    let value = ((word >> (pair as usize * 64)) & U256::from(u64::MAX)).to::<u64>();
-    (value & accounting::MAX_ACCOUNT, (value >> 40) as u32)
+pub fn unpack(word: U256, lane: u64) -> u64 {
+    assert!(lane < 4);
+    ((word >> (lane as usize * 64)) & U256::from(u64::MAX)).to::<u64>()
 }
-fn replace(word: U256, pair: u64, account: u64, nonce: u32) -> U256 {
-    let shift = pair as usize * 64;
-    (word & !(U256::from(u64::MAX) << shift))
-        | ((U256::from(account) | (U256::from(nonce) << 40)) << shift)
+fn replace(word: U256, lane: u64, account: u64) -> U256 {
+    let shift = lane as usize * 64;
+    (word & !(U256::from(u64::MAX) << shift)) | (U256::from(account) << shift)
 }
 pub fn keys_hash(keys: &[B256; 4]) -> B256 {
     let mut bytes = Vec::with_capacity(128);
@@ -72,9 +70,9 @@ pub fn execute(input: &Input) -> Result<Transition, String> {
             if key == B256::ZERO {
                 return Err("unregistered id".into());
             }
-            let (account, nonce) = unpack(new, id % 4);
-            let (account, nonce) = accounting::apply(account, nonce, key.0, actions)?;
-            new = replace(new, id % 4, account, nonce);
+            let account = unpack(new, id % 4);
+            let account = accounting::apply(account, key.0, actions)?;
+            new = replace(new, id % 4, account);
         }
         if new != old {
             let mut used_keys = *keys;
@@ -122,21 +120,10 @@ mod tests {
     fn pair_boundaries() {
         let mut w = U256::ZERO;
         for p in 0..4 {
-            w = replace(
-                w,
-                p,
-                accounting::MAX_ACCOUNT - p,
-                accounting::MAX_NONCE - p as u32,
-            );
+            w = replace(w, p, u64::MAX - p);
         }
         for p in 0..4 {
-            assert_eq!(
-                unpack(w, p),
-                (
-                    accounting::MAX_ACCOUNT - p,
-                    accounting::MAX_NONCE - p as u32
-                )
-            );
+            assert_eq!(unpack(w, p), u64::MAX - p);
         }
     }
     #[test]
