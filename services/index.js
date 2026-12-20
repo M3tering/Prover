@@ -5,6 +5,7 @@ const { actionTransports } = require('./ingestion/transports')
 const { createApp } = require('./ingestion/http')
 const pgp = require('pg-promise')()
 const { identity: target, withActive } = require('./fork/target.cjs')
+const { ReplayCache } = require('./ingestion/replays')
 const { Chain, ingest } = require('./validation')
 const MigrationManager = require('./db/migration-manager')
 
@@ -22,10 +23,12 @@ async function main() {
   await chainFor((await target(db)).rollup).snapshot()
   const max = Number(process.env.MAX_BATCH_ACTIONS || 1000)
   if (!Number.isSafeInteger(max) || max < 1) throw new Error('MAX_BATCH_ACTIONS must be a positive integer')
+  const replays = new ReplayCache()
   const active = new Set()
   const shutdown = new AbortController()
   let subscription, streamr, server
   const state = {
+    replayHits: replays.hits,
     https: transports.port ? 'enabled' : 'disabled',
     streamr: transports.streamId ? 'connecting' : 'disabled',
     waku: transports.wakuUrl ? 'connecting' : 'disabled'
@@ -33,7 +36,7 @@ async function main() {
   async function accept(items, source) {
     if (active.has(source)) { const e = new Error('ingestion busy; retry'); e.status = 429; throw e }
     active.add(source)
-    try { return await withActive(db, row => ingest(db, chainFor(row.rollup), items, source, max)) }
+    try { return await withActive(db, row => ingest(db, chainFor(row.rollup), items, source, max, replays)) }
     finally { active.delete(source) }
   }
   const app = createApp(accept, async () => {
@@ -45,8 +48,9 @@ async function main() {
   // The proving worker runs in a separate container without a public listener.
   if (transports.streamId) {
     const { StreamrClient } = require('@streamr/sdk')
-    streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
-    subscription = require('./ingestion/streamr').receiveStream(streamr, transports.streamId, accept, state, shutdown.signal)
+    const { streamrOptions, receiveStream } = require('./ingestion/streamr')
+    streamr = new StreamrClient(streamrOptions(process.env.STREAMR_PRIVATE_KEY))
+    subscription = receiveStream(streamr, transports.streamId, accept, state, shutdown.signal)
   }
   const waku = transports.wakuUrl && receiveWaku(transports.wakuUrl,
     process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)

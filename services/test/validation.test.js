@@ -24,7 +24,7 @@ test('signed format, full uint64 capacity and independent transport metadata', (
 })
 test('invalid entries are discarded without DB writes; RPC failures remain retryable', async () => {
   let writes = 0
-  const db = { tx: async () => { writes++ } }
+  const db = { any: async () => [], tx: async () => { writes++ } }
   const chain = { snapshot: async () => ({meter: async () => ({key,account:0n})}) }
   const bad = signed(23,1); bad.message = bad.message.slice(0,18) + '00'.repeat(64)
   assert.deepEqual(await ingest(db,chain,[bad,{message:'bad'},null,signed(1,0)],'https'),{accepted:0,duplicates:0,discarded:4})

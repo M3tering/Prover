@@ -8,9 +8,9 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
   await db.task(c=>new MigrationManager(c,require('path').join(__dirname,'../db/migrations')).runMigrations())
   await db.none('TRUNCATE m3ter_payloads')
   const secret=new Uint8Array(32).fill(45),key=Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
-  function action(n) {
+  function action(n, signer = secret) {
     const b=Buffer.alloc(9); b.writeBigUInt64BE(BigInt(n),1)
-    return {m3ter_id:7,message:b.toString('hex')+Buffer.from(ed25519.sign(b,secret)).toString('hex')}
+    return {m3ter_id:7,message:b.toString('hex')+Buffer.from(ed25519.sign(b,signer)).toString('hex')}
   }
   const chain={snapshot:async()=>({meter:async()=>({key,account:0n})})}
   const results=await Promise.all([ingest(db,chain,[action(1)],'https'),ingest(db,chain,[action(1)],'streamr')])
@@ -24,6 +24,19 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
   const rows=await db.any('SELECT energy,message,signature FROM m3ter_payloads ORDER BY energy')
   assert.deepEqual(rows.map(r=>BigInt(r.energy)),[1n,3n,max])
   for(const row of rows) assert.equal(row.message+row.signature,action(row.energy).message)
+  const { ReplayCache } = require('../ingestion/replays')
+  const cache = new ReplayCache()
+  const send = (signer, reading) => ingest(db, {
+    snapshot:async()=>({meter:async()=>({key:Buffer.from(ed25519.getPublicKey(signer)).toString('hex'),account:0n})})
+  },reading,'waku',100,cache)
+  const rotated = new Uint8Array(32).fill(46)
+  assert.equal((await send(secret,action(max))).duplicates,1)
+  assert.equal(cache.hits.database,1)
+  assert.equal((await send(secret,action(max))).duplicates,1)
+  assert.equal(cache.hits.memory,1)
+  assert.equal((await send(rotated,action(max,rotated))).accepted,1)
+  assert.equal((await send(secret,action(max))).accepted,1)
+  assert.equal((await db.one('SELECT signature FROM m3ter_payloads WHERE energy=$1',max.toString())).signature,action(max).message.slice(18))
   const {prepare}=require('../proving/scheduler')
   assert.equal(await prepare(db,chain,10),1)
   assert.equal((await db.one("SELECT energy FROM m3ter_payloads WHERE queue_status='ready'")).energy,max.toString())
@@ -32,7 +45,7 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
   assert.equal((await db.one("SELECT count(*)::int AS n FROM m3ter_payloads WHERE NOT is_verified")).n,0)
   assert.equal((await ingest(db,consumed,[action(4)],'https')).discarded,1)
   // A DB outage must roll back the whole transaction.
-  const failingDb={tx:callback=>db.tx(tx=>callback({one:tx.one.bind(tx),oneOrNone:async(sql,args)=>{
+  const failingDb={any:db.any.bind(db),tx:callback=>db.tx(tx=>callback({one:tx.one.bind(tx),oneOrNone:async(sql,args)=>{
    if(Number(args[1])===7)throw Error('simulated database failure')
    return tx.oneOrNone(sql,args)
   }}))}

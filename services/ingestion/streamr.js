@@ -2,7 +2,19 @@
 const { setTimeout: sleep } = require('node:timers/promises')
 const { InvalidPayload } = require('../validation')
 
+// Stay connected for live delivery. The SDK's connection GC threshold is soft
+// and does not limit locked stream peers or disable routing.
+function streamrOptions(privateKey) {
+  return {
+    ...(privateKey ? { auth: { privateKey } } : {}),
+    metrics: false,
+    network: { controlLayer: { websocketPortRange: null, maxConnections: 16 } }
+  }
+}
+
 async function receiveStream(client, id, accept, state, signal, delay = sleep) {
+  state.streamrBatches = 0
+  state.streamrActions = 0
   while (!signal.aborted) {
     let sub
     try {
@@ -16,6 +28,12 @@ async function receiveStream(client, id, accept, state, signal, delay = sleep) {
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
             const result = await accept(content, 'streamr')
+            state.streamrBatches++
+            state.streamrActions += result.accepted + result.duplicates
+            state.streamrLastBatch = {
+              at: new Date().toISOString(),
+              accepted: result.accepted, duplicates: result.duplicates, discarded: result.discarded
+            }
             console.log(`Streamr accepted ${result.accepted}, duplicates ${result.duplicates}, discarded ${result.discarded}`)
             break
           } catch (error) {
@@ -40,4 +58,4 @@ async function receiveStream(client, id, accept, state, signal, delay = sleep) {
   }
 }
 
-module.exports = { receiveStream }
+module.exports = { streamrOptions, receiveStream }

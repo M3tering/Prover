@@ -1,5 +1,6 @@
 'use strict'
 const { ed25519 } = require('@noble/curves/ed25519')
+const { ReplayCache } = require('./ingestion/replays')
 const { Interface } = require('ethers')
 const abi = new Interface([
   'function FORMAT() view returns (uint8)',
@@ -69,7 +70,7 @@ class Chain {
     } }
   }
 }
-async function ingest(db, chain, items, source, max = 1000) {
+async function ingest(db, chain, items, source, max = 1000, replays = new ReplayCache(0)) {
   const entries = Array.isArray(items) ? items : [items]
   if (entries.length > max) {
     const error = new Error(`batch exceeds ${max} actions`); error.status = 413; throw error
@@ -79,43 +80,55 @@ async function ingest(db, chain, items, source, max = 1000) {
     try { actions.push(decode(item)) }
     catch (error) { if (!(error instanceof InvalidPayload)) throw error; counts.discarded++ }
   }
-  if (!actions.length) return counts
+  const fresh = await replays.filter(db, chain, actions, counts)
+  if (!fresh.length) return counts
   // RPC failures must remain retryable errors, not successful discards. Complete
   // chain validation before starting the DB transaction to avoid partial writes.
   const snapshot = await chain.snapshot()
-  for (const action of actions) {
+  for (const action of fresh) {
     const state = await snapshot.meter(action.m3ter_id)
-    if (action.energy <= state.account) { counts.discarded++; continue }
+    if (action.energy <= state.account) { counts.discarded += action.copies; continue }
     try { authenticate(action, state.key) }
-    catch (error) { if (!(error instanceof InvalidPayload)) throw error; counts.discarded++; continue }
+    catch (error) { if (!(error instanceof InvalidPayload)) throw error; counts.discarded += action.copies; continue }
     valid.push({ ...action, key: state.key })
   }
   if (!valid.length) return counts
   // Acquire unique-index locks in a consistent order across concurrent requests.
   valid.sort((a,b) => a.m3ter_id - b.m3ter_id || (a.energy < b.energy ? -1 : a.energy > b.energy ? 1 : 0))
-  return db.tx(async tx => {
+  const committed = []
+  await db.tx(async tx => {
     for (const action of valid) {
       const row = await tx.oneOrNone(`INSERT INTO m3ter_payloads
         (m3ter_id,energy,message,signature,is_verified,source,queue_status)
         VALUES ($1,$2,$3,$4,false,$5,'pending') ON CONFLICT (m3ter_id,energy) DO NOTHING RETURNING id`,
       [action.m3ter_id, action.energy.toString(), action.message, action.signature, source])
-      if (row) counts.accepted++
-      else {
+      if (!row) {
         const prior = await tx.one('SELECT * FROM m3ter_payloads WHERE m3ter_id=$1 AND energy=$2 FOR UPDATE', [action.m3ter_id, action.energy.toString()])
-        if (prior.message === action.message && prior.signature === action.signature) counts.duplicates++
-        else if (!prior.is_verified) {
+        if (prior.message === action.message && prior.signature === action.signature) {
+          counts.duplicates += action.copies
+          if (!prior.is_verified && !prior.inherited_from) committed.push(action)
+          continue
+        }
+        if (!prior.is_verified) {
           // A rotated key can authenticate the same register as the previous key.
-          try { authenticate(prior, action.key); counts.duplicates++; continue }
+          try { authenticate(prior, action.key); counts.duplicates += action.copies; continue }
           catch (error) { if (!(error instanceof InvalidPayload)) throw error }
           if (prior.inherited_from) await tx.none('INSERT INTO displaced_fork_payloads(parent,payload) SELECT inherited_from,to_jsonb(p) FROM m3ter_payloads p WHERE id=$1',prior.id)
           await tx.none(`UPDATE m3ter_payloads SET message=$2,signature=$3,source=$4,
             inherited_from=NULL,queue_status='pending',reason=NULL,checked_at=NULL,created_at=now() WHERE id=$1`,
             [prior.id,action.message,action.signature,source])
-          counts.accepted++
-        } else counts.discarded++
+        } else {
+          counts.discarded += action.copies
+          continue
+        }
       }
+      counts.accepted++
+      counts.duplicates += action.copies - 1
+      committed.push(action)
     }
-    return counts
   })
+  // Failed commits must remain retryable across all transports.
+  for (const action of committed) replays.remember(action)
+  return counts
 }
 module.exports = { decode, authenticate, Chain, InvalidPayload, ingest }
