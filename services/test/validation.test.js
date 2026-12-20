@@ -24,7 +24,7 @@ test('wire prefix, signed fields and capacity', () => {
 })
 test('invalid entries are discarded without DB writes; RPC failures remain retryable', async () => {
   let writes = 0
-  const db = { tx: async () => { writes++ } }
+  const db = { any: async () => [], tx: async () => { writes++ } }
   const chain = { snapshot: async () => ({meter: async () => ({key,nonce:0})}) }
   const bad = signed(23,1); bad.message = bad.message.slice(0,16) + '00'.repeat(64)
   assert.deepEqual(await ingest(db,chain,[bad,{message:'bad'},null,signed(1,0)],'https'),{accepted:0,duplicates:0,discarded:4})
