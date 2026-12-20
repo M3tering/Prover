@@ -78,6 +78,10 @@ The cache holds up to 131,072 entries for up to two hours. It resets on restart 
 
 Use `./node gaps` to see which readings are pending and whether any nonces are missing. Use `./node logs worker` to follow a batch. The worker resumes saved proof requests after interruptions. If SP1 confirms that execution succeeded but proving failed, the worker can buy one replacement after rechecking the readings. If recovery needs operator review, `./node status` identifies the attempt. Back up PostgreSQL with `./node backup` and preserve the Docker `proofs` volume alongside it.
 
+The Streamr subscriber keeps a direct connection to the configured stream. The SDK's telemetry and WebSocket listener are disabled. The connection cleanup threshold is 16. Streamr can retain additional peers for active network operations, and discovery and routing still consume bandwidth between deliveries.
+
+When Streamr is configured, `GET /health` includes the number of batches processed (`streamrBatches`) and the sum of accepted and duplicate readings (`streamrActions`). After the first successful ingestion, `streamrLastBatch` gives its UTC time and accepted, duplicate and discarded counts. A batch that is entirely duplicates still confirms delivery. Counters reset when the API restarts. A subscription alone does not confirm delivery.
+
 The Streamr subscriber processes one message at a time. A transient validation-service failure gets two short retries before the subscriber advances. The next publisher rebroadcast covers longer outages.
 
 ## Forking a Rollup

@@ -48,8 +48,9 @@ async function main() {
   // The proving worker runs in a separate container without a public listener.
   if (transports.streamId) {
     const { StreamrClient } = require('@streamr/sdk')
-    streamr = new StreamrClient(process.env.STREAMR_PRIVATE_KEY ? { auth: { privateKey: process.env.STREAMR_PRIVATE_KEY } } : {})
-    subscription = require('./ingestion/streamr').receiveStream(streamr, transports.streamId, accept, state, shutdown.signal)
+    const { streamrOptions, receiveStream } = require('./ingestion/streamr')
+    streamr = new StreamrClient(streamrOptions(process.env.STREAMR_PRIVATE_KEY))
+    subscription = receiveStream(streamr, transports.streamId, accept, state, shutdown.signal)
   }
   const waku = transports.wakuUrl && receiveWaku(transports.wakuUrl,
     process.env.WAKU_CONTENT_TOPIC || defaultTopic, accept, state, shutdown.signal, max)
