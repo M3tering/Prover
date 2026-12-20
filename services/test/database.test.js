@@ -25,13 +25,14 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
    assert.equal(row.signature,action(row.nonce).message.slice(16))
    assert.equal(Number(row.energy),1000)
   }
+  await db.none('UPDATE m3ter_payloads SET is_verified=true WHERE nonce<=3')
   const consumed={snapshot:async()=>({meter:async()=>({key,nonce:3})})}
   assert.deepEqual(await ingest(db,consumed,[action(1),action(4)],'https'),{accepted:1,duplicates:0,discarded:1})
   const conflict=await Promise.all([ingest(db,chain,[action(5,1000)],'https'),ingest(db,chain,[action(5,2000)],'https')])
   assert.equal(conflict.reduce((s,r)=>s+r.accepted,0),1)
   assert.equal(conflict.reduce((s,r)=>s+r.discarded,0),1)
   // A DB outage must roll back the whole transaction and propagate for retry.
-  const failingDb={tx:callback=>db.tx(tx=>callback({one:tx.one.bind(tx),oneOrNone:async(sql,args)=>{
+  const failingDb={any:db.any.bind(db),tx:callback=>db.tx(tx=>callback({one:tx.one.bind(tx),oneOrNone:async(sql,args)=>{
    if(args[1]===7)throw Error('simulated database failure')
    return tx.oneOrNone(sql,args)
   }}))}

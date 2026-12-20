@@ -12,7 +12,7 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
   }
   const stored=new Map()
   let unavailable=false,busy=false,dbUnavailable=false
-  const db={tx:async cb=>{
+  const db={any:async()=>[],tx:async cb=>{
     if(dbUnavailable)throw Error('private database error')
     return cb({
       oneOrNone:async(_sql,args)=>{
