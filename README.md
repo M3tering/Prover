@@ -1,6 +1,6 @@
 # 🧮 M3tering Prover · Dénoncer
 
-The prover verifies Ed25519 signatures over cumulative energy registers and commits the greatest authenticated total for each meter to the [Rollup](https://github.com/M3tering/Rollup/tree/denoncer). The SP1 guest checks each changed lane. An untrusted host cannot manufacture energy by repeating a reading.
+The prover verifies Ed25519 signatures over cumulative energy registers and commits the greatest authenticated total for each meter to the [Rollup](https://github.com/M3tering/Rollup/tree/denoncer). The SP1 guest checks one signed maximum per claimed meter. An untrusted host cannot manufacture energy by repeating a reading.
 
 ## How a register advances
 
@@ -10,7 +10,25 @@ For example, readings of 600, 1250, 900 and 1250 mWh settle to 1250 mWh in any o
 
 The intake API authenticates readings before storage. PostgreSQL uses exact decimal integers to preserve the entire uint64 range. The scheduler checks keys again, selects one maximum per meter and applies the proving and transaction budgets. A cold node needs only the current Rollup and a rebroadcast reading. The worker runs the SP1 guest locally before requesting a network proof.
 
-Anyone can also call `submitReading(id,message,r,s)` directly. A concurrent change to a word invalidates a batch based on its previous value. A saved proof with no signed transaction can be superseded once a conflicting update is finalized. Signed transactions retain the normal recovery safeguards.
+### Overlapping submissions
+
+Anyone can call `submitReading(id,message,r,s)` directly or operate an independent prover. Suppose a batch claims 100 mWh for meter 8 and 400 mWh for meter 9. While SP1 works, a direct submission raises meter 8 to 110 mWh. The proof still advances meter 9 to 400 mWh if its stored value is lower. The contract keeps 110 mWh for meter 8.
+
+The host reads existing words to choose useful claims and estimate gas. The guest receives the chain ID (32 bytes), Rollup address (20 bytes), then one record per meter ordered by increasing ID. Each record concatenates the ID (8 bytes), public key (32), signed message (9) and Ed25519 signature (64). Integers are big-endian. The guest rejects duplicates, zero claims, invalid signatures and out-of-range IDs. Its single 32-byte public value binds the chain, deployment, slot numbers, claims and claimed keys. Stored balances never enter the proof.
+
+After a restart, the worker can reuse a partially covered request or proof. It stops submitting once all claims are covered at finality. A key change for **any claimed meter** invalidates the statement while the key differs, including a meter whose total is already covered. The worker retires an unsigned attempt if its key differs at both finality and the current head. Signed transactions always go through transaction recovery. An ambiguous payment still requires review.
+
+### Batch capacity
+
+With the default current gas model and 15 million gas budgets, initial admission allows up to 647 existing words or 322 fresh words. Each word can carry one to four claims. The worker estimates the actual calldata on the target chain, reserves verifier gas and keeps 20% headroom. It checks the real transaction again after proving. The SP1 cycle, PGU, memory and price limits apply independently. Large batches can require a smaller set of claims even when the Ethereum transaction fits.
+
+To measure a dense batch without a wallet or a proof purchase, run the following on a machine with sufficient shared memory. The higher cycle limit applies only to this command. Use `647 1` for one claim per slot.
+
+```sh
+node ops/register-fixture.cjs 647 4 > /tmp/denoncer-registers.json
+SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-registers.json MAX_PROVER_CYCLES=500000000 \
+  cargo run --locked -p m3tering-prover --features proving -- execute-fixture
+```
 
 ## Start contributing
 
@@ -33,7 +51,7 @@ For API or worker changes, use Node.js 24 and run `npm ci --prefix services`, th
 
 ## Run a node
 
-Use a fresh database, proofs volume and compatible format-zero Rollup. Never reuse the previous deployment's packed state or queue. Build these branch images with `./node build` before starting unless you have published matching images yourself.
+Use a fresh database, proofs volume and a new Rollup deployment matching [this guest and contract revision](release/program-build.json). The format byte alone cannot distinguish the older proof rules. Never reuse the previous deployment's packed state or queue. Build these branch images with `./node build` before starting unless you have published matching images yourself.
 
 From the repository root, use Docker with Compose. Setup asks for a Sepolia RPC URL, a deployed Rollup address, wallet credentials, and the optional action intake settings. Choose **no** when asked to enable paid proving if you only want to receive and inspect readings.
 
@@ -109,7 +127,9 @@ The release manifest in `release/fork-rollup.json` pins the Rollup source revisi
 
 The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The entire lane stores mWh. The contract also exposes `account(id)`.
 
-Each commit supplies the changed words in ascending slot order. Each record contains a four-byte slot number followed by its full 32-byte replacement, both big-endian. The proof binds the chain, Rollup address, old and new words, and keys used for the update. A successful commit emits the same records in `StateCommitted(bytes updates)`. The [encoding fixture](fixtures/encoding.json) gives a worked input for testing decoders.
+Batch calldata contains sorted 36-byte records, each a four-byte slot and a 32-byte claim word. Both are big-endian. Zero lanes are omitted claims. The statement hashes `chainId[32] || rollup[20] || (slot[4] || claims[32] || keysHash[32]) ...` with Keccak-256. Each keysHash covers four concatenated keys in increasing meter ID order with 32 zero bytes for each omitted lane. See the [encoding fixture](fixtures/encoding.json).
+
+Indexers should use `StateCommitted(bytes updates)`. This event contains the full resulting words in the same record format, including preserved registers. A fully covered batch succeeds silently. A direct submission must strictly advance its register.
 
 ## Optional Waku ingestion
 

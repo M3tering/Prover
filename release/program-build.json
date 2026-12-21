@@ -1,7 +1,7 @@
 {
-  "program_key": "0x00519c7f493f07e9226f4a51a9763993f855541ed525f05d01f25b629a8f0d82",
-  "elf_sha256": "310d969c42305e108117289d6be3e584f61215f29f529d901bc2fba7392305a2",
-  "guest_commit": "9ee4b655c22ac51c70e225363fcc872cdec0380e",
-  "rollup_commit": "be961b5f48ee1a12c08325bb61f0b38254529cac",
+  "program_key": "0x00f0262d00a4eae03893e29d03126ca6cec41f5dbe5221abadc3a2e83225eb9f",
+  "elf_sha256": "48e84124008bff5528439f8823dde61d58639027861c256fe2d114de12576a5c",
+  "guest_commit": "f466165f5e81ef14c4cb9ceabf89ceafd5b6005b",
+  "rollup_commit": "273a3bf29499cb120234533fd7fb3d76c9a9bae2",
   "format": 0
 }

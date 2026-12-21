@@ -64,6 +64,36 @@ function firstCheckAt(root, interval, now = Date.now()) {
   }
   return latest ? Math.max(now, latest + interval * 1000) : now
 }
+async function superseded(chain, input, transition) {
+  if (input.rollup.toLowerCase() !== chain.rollup.toLowerCase() || BigInt(input.chain_id) !== BigInt(chain.chainId)) {
+    throw Error('recovery domain mismatch')
+  }
+  const finalized = await chain.snapshot('finalized')
+  const block = finalized.block.hash
+  let useful = false, latest
+  if (!transition.updates.length) throw Error('empty recovery batch')
+  for (const { slot, claims } of transition.updates) {
+    const word = BigInt(claims)
+    if (word <= 0n || word >> 256n) throw Error('invalid recovery claims')
+    for (let lane = 0; lane < 4; lane++) {
+      const claim = BigInt.asUintN(64, word >> BigInt(lane * 64))
+      if (!claim) continue
+      const id = Number(slot) * 4 + lane
+      const meter = await finalized.meter(id)
+      if (claim > meter.account) useful = true
+      // Even a covered claim contributes its key to the proof statement.
+      const key = input.keys[slot][lane].toLowerCase()
+      if (meter.key.toLowerCase() !== key) {
+        latest ??= await chain.snapshot()
+        if ((await latest.meter(id)).key.toLowerCase() !== key) {
+          return { block, id, reason: 'claimed key changed at finality and head' }
+        }
+      }
+    }
+  }
+  if (!useful) return { block, reason: 'all claims covered at finality' }
+}
+
 function startWorker(db, chain, state, lookupRequest = requestDetails, guard = job => job(), root = process.env.BATCH_DIR || '/data/batches') {
   fs.mkdirSync(root, { recursive: true })
   state = new Proxy(state, { set(object, name, value) {
@@ -131,25 +161,14 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     const replacement = path.join(original, 'replacement')
     const retryPaid = ['paid-attempt.json', 'request.json', 'proof.bin', 'transaction.json'].some(file => has(replacement, file))
     const out = retryPaid ? replacement : original
-    // A direct submission can invalidate the exact old-word commitment.
-    // Wait for finality, and never abandon an already signed transaction.
-    if (has(out, 'proof.bin') && !has(out, 'transaction.json')) {
-      const input = read(out, 'input.json')
-      const snapshot = await chain.snapshot('finalized')
-      for (const update of read(out, 'transition.json').updates) {
-        for (let lane = 0; lane < 4; lane++) {
-          const id = Number(update.slot) * 4 + lane
-          const shift = BigInt(lane * 64)
-          const old = BigInt.asUintN(64, BigInt(update.old) >> shift)
-          const next = BigInt.asUintN(64, BigInt(update.new) >> shift)
-          const meter = await snapshot.meter(id)
-          if (meter.account > old || (next !== old && meter.key.toLowerCase() !== input.keys[update.slot][lane].toLowerCase() &&
-              (await (await chain.snapshot()).meter(id)).key.toLowerCase() !== input.keys[update.slot][lane].toLowerCase())) {
-            mark(original, 'superseded.json', { block: snapshot.block.hash, id, reason: 'finalized register or key changed' })
-            state.worker = 'proof superseded; rebuild on next check'
-            return
-          }
-        }
+    // A competing proof can cover some claims without invalidating the rest.
+    // Always recover signed transactions and leave ambiguous payments paused.
+    if (!has(out, 'transaction.json') && (has(out, 'request.json') || has(out, 'proof.bin'))) {
+      const decision = await superseded(chain, read(out, 'input.json'), read(out, 'transition.json'))
+      if (decision) {
+        mark(original, 'superseded.json', decision)
+        state.worker = decision.reason
+        return
       }
     }
     if (['proof.bin', 'transaction.json'].some(file => has(out, file))) {
@@ -170,17 +189,6 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     }
     if (policy !== 'replace' || retryPaid) {
       state.worker = 'needs review: terminal SP1 request ' + requestId
-      return
-    }
-    const snapshot = await chain.snapshot('finalized')
-    let pending = false
-    for (const [id, actions] of Object.entries(read(original, 'input.json').actions)) {
-      const { account } = await snapshot.meter(Number(id))
-      if (actions.some(action => BigInt('0x' + action.message.replace(/^0x/, '').slice(2)) > account)) pending = true
-    }
-    if (!pending) {
-      mark(original, 'superseded.json', { requestId, block: snapshot.block.hash })
-      state.worker = 'original readings already committed'
       return
     }
     if (!await queueReady()) { state.worker = 'waiting for eligible readings'; return }
@@ -248,4 +256,4 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
   timer = setTimeout(() => { activeTask = tick() }, delay)
   return { async stop() { stopping = true; clearTimeout(timer); if (child) child.kill('SIGTERM'); await activeTask } }
 }
-module.exports = { prepare, unresolved, startWorker, firstCheckAt }
+module.exports = { superseded, prepare, unresolved, startWorker, firstCheckAt }
