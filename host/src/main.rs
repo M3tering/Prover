@@ -172,7 +172,10 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
         indices.iter().all(|i| *i <= transition::MAX_SLOT),
         "id exceeds uint32 slot"
     );
-    for slot in indices.into_iter().take(max) {
+    for slot in indices {
+        if keys.len() == max {
+            break;
+        }
         let old = if U256::from(slot) < word_count {
             rpc.view_arg(rollup, "words(uint256)", U256::from(slot), tag.clone())
                 .await?
@@ -235,8 +238,9 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     // transaction always uses the deployed verifier and its genuine proof.
     let mut low = 0usize;
     let mut high = t.updates.len();
+    // The conservative plan usually fits in full. Only bisect after a failed estimate.
+    let mut count = high;
     while low < high {
-        let count = (low + high + 1) / 2;
         let payload = &t.payload[..count * 36];
         let fits = estimate_update_gas(rpc, rollup, payload, b)
             .await
@@ -246,6 +250,7 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
         } else {
             high = count - 1;
         }
+        count = (low + high + 1) / 2;
     }
     ensure!(low > 0, "live gas admission failed: RPC must support eth_estimateGas state overrides and at least one slot must fit");
     if low < t.updates.len() {
@@ -862,28 +867,36 @@ async fn reconcile(input: &Input, t: &Transition) -> Result<()> {
 #[cfg(feature = "proving")]
 async fn execute_fixture() -> Result<()> {
     use sp1_sdk::{Elf, HashableKey, Prover, ProverClient, ProvingKey, SP1Stdin};
-    let input: Input = serde_json::from_slice(&std::fs::read(required("WITNESS_FILE")?)?)?;
-    let expected = transition::execute(&input).map_err(|e| anyhow!(e))?;
     let client = ProverClient::builder().light().build().await;
     let elf = Elf::from(std::fs::read(required("SP1_ELF")?)?);
     let pk = client.setup(elf.clone()).await?;
     println!("Program verification key: {}", pk.verifying_key().bytes32());
-    let mut stdin = SP1Stdin::new();
-    stdin.write_slice(&transition::witness(&input).map_err(|e| anyhow!(e))?);
-    let (public, report) = client
-        .execute(elf, stdin)
-        .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
-        .calculate_gas(true)
-        .await?;
-    ensure!(
-        public.as_slice() == expected.public_values.as_slice(),
-        "SP1 guest public values differ from host"
-    );
-    println!(
-        "SP1 local execution: {} cycles; {:?} PGU",
-        report.total_instruction_count(),
-        report.gas()
-    );
+    // Reuse the same SP1 setup for all offline workload samples.
+    for path in std::iter::once(required("WITNESS_FILE")?).chain(std::env::args().skip(2)) {
+        let input: Input = serde_json::from_slice(&std::fs::read(path)?)?;
+        let expected = transition::execute(&input).map_err(|e| anyhow!(e))?;
+        println!(
+            "Executing {} words, {} signed claims",
+            expected.updates.len(),
+            input.actions.len()
+        );
+        let mut stdin = SP1Stdin::new();
+        stdin.write_slice(&transition::witness(&input).map_err(|e| anyhow!(e))?);
+        let (public, report) = client
+            .execute(elf.clone(), stdin)
+            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
+            .calculate_gas(true)
+            .await?;
+        ensure!(
+            public.as_slice() == expected.public_values.as_slice(),
+            "SP1 guest public values differ from host"
+        );
+        println!(
+            "SP1 local execution: {} cycles; {:?} PGU",
+            report.total_instruction_count(),
+            report.gas()
+        );
+    }
     Ok(())
 }
 #[cfg(feature = "proving")]

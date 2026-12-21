@@ -157,6 +157,12 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     }
     return policy
   }
+  // Gas admission and queue size may already have cut a large MAX_ACTIONS
+  // down to a much smaller witness. Never execute that same oversized set again.
+  function reducedLimit(out, limit) {
+    const count = has(out, 'input.json') ? Object.keys(read(out, 'input.json').actions).length : limit
+    return Math.floor(Math.min(limit, count) / 2)
+  }
   async function recoverBatch(original) {
     const replacement = path.join(original, 'replacement')
     const retryPaid = ['paid-attempt.json', 'request.json', 'proof.bin', 'transaction.json'].some(file => has(replacement, file))
@@ -211,7 +217,8 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
         return
       }
       if (!has(replacement, 'reduce-batch.json') || limit <= 1) return
-      limit = Math.max(1, Math.floor(limit / 2))
+      limit = reducedLimit(replacement, limit)
+      if (!limit) return
     }
   }
   async function tick() {
@@ -239,7 +246,8 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
             break
           }
           if (exit === 0 || maxActions <= 1 || fs.existsSync(path.join(out,'paid-attempt.json')) || !fs.existsSync(path.join(out,'reduce-batch.json'))) break
-          maxActions = Math.max(1, Math.floor(maxActions / 2))
+          maxActions = reducedLimit(out, maxActions)
+          if (!maxActions) break
           console.log(`Reducing local execution batch to ${maxActions} actions before any proof purchase`)
         }
       })

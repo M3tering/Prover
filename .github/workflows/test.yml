@@ -35,29 +35,22 @@ jobs:
         run: |
           ./ops/build-guest
           cmp release/program.elf elf/m3tering-program
-      - name: Execute authenticated fixture without buying a proof
-        env:
-          SP1_ELF: elf/m3tering-program
-          WITNESS_FILE: fixtures/input.json
-        run: |
-          cargo run --locked -p m3tering-prover --features proving -- execute-fixture | tee execution.log
-          key=$(jq -r .program_key release/program-build.json)
-          grep -F "Program verification key: $key" execution.log
-
       - uses: actions/setup-node@v4
         with:
           node-version: '24.16.0'
-      - name: Execute sparse and dense register batches without purchasing proofs
+      - name: Execute authenticated fixture and scaled register batches without buying proofs
         env:
-          SP1_ELF: release/program.elf
+          SP1_ELF: elf/m3tering-program
+          WITNESS_FILE: fixtures/input.json
           MAX_PROVER_CYCLES: '500000000'
         run: |
-          export WITNESS_FILE="$RUNNER_TEMP/registers.json"
-          for lanes in 1 4; do
-            echo "647 words with $lanes signed claims each"
-            node ops/register-fixture.cjs 647 "$lanes" > "$WITNESS_FILE"
-            target/debug/m3tering-prover execute-fixture
-          done
+          set -o pipefail
+          node ops/register-fixture.cjs 647 1 > "$RUNNER_TEMP/sparse.json"
+          node ops/register-fixture.cjs 647 4 > "$RUNNER_TEMP/dense.json"
+          target/debug/m3tering-prover execute-fixture "$RUNNER_TEMP/sparse.json" "$RUNNER_TEMP/dense.json" | tee execution.log
+          key=$(jq -r .program_key release/program-build.json)
+          grep -F "Program verification key: $key" execution.log
+          grep -F "Executing 647 words, 2588 signed claims" execution.log
 
       - name: Reproduce genesis guest and execute the historical fork fixture
         run: |

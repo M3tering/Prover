@@ -70,10 +70,12 @@ test('scheduler reduces only unpaid local-admission failures and stops once a pa
   fs.writeFileSync(binary,`#!/usr/bin/env node
 const fs=require('fs'),path=require('path');const out=process.env.OUTPUT_DIR;
 fs.writeFileSync(path.join(out,'actions'),process.env.MAX_ACTIONS);
+// A 10,000-action ceiling produced a four-meter witness after gas admission.
+if(process.env.MAX_ACTIONS==='10000')fs.writeFileSync(path.join(out,'input.json'),JSON.stringify({actions:{0:[],1:[],2:[],3:[]}}));
 fs.writeFileSync(path.join(out,Number(process.env.MAX_ACTIONS)>1?'reduce-batch.json':'paid-attempt.json'),'{}');process.exit(1);
 `,{mode:0o700})
   const saved={...process.env}
-  Object.assign(process.env,{BATCH_DIR:path.join(root,'batches'),PROVER_BINARY:binary,PROVING_ENABLED:'true',PROVE_INTERVAL_SECONDS:'30',MAX_ACTIONS:'4'})
+  Object.assign(process.env,{BATCH_DIR:path.join(root,'batches'),PROVER_BINARY:binary,PROVING_ENABLED:'true',PROVE_INTERVAL_SECONDS:'30',MAX_ACTIONS:'10000'})
   const worker=startWorker({any:async()=>[],one:async()=>({count:1})},{snapshot:async()=>({})},{})
   try {
     for(let i=0;i<100;i++){
@@ -82,6 +84,6 @@ fs.writeFileSync(path.join(out,Number(process.env.MAX_ACTIONS)>1?'reduce-batch.j
       await new Promise(r=>setTimeout(r,100))
     }
     const values=fs.readdirSync(path.join(root,'batches')).map(d=>Number(fs.readFileSync(path.join(root,'batches',d,'actions'),'utf8'))).sort((a,b)=>b-a)
-    assert.deepEqual(values,[4,2,1])
+    assert.deepEqual(values,[10000,2,1])
   } finally {await worker.stop();for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);fs.rmSync(root,{recursive:true})}
 })

@@ -2,6 +2,6 @@
   "program_key": "0x00f0262d00a4eae03893e29d03126ca6cec41f5dbe5221abadc3a2e83225eb9f",
   "elf_sha256": "48e84124008bff5528439f8823dde61d58639027861c256fe2d114de12576a5c",
   "guest_commit": "f466165f5e81ef14c4cb9ceabf89ceafd5b6005b",
-  "rollup_commit": "273a3bf29499cb120234533fd7fb3d76c9a9bae2",
+  "rollup_commit": "73f49f096d6a4a5f930acdf867c8bdfc1ee5a1eb",
   "format": 0
 }
