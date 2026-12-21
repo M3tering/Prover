@@ -15,7 +15,6 @@ fn fixture() -> Input {
     Input {
         chain_id: U256::from(1),
         rollup: Address::repeat_byte(0x11),
-        words: BTreeMap::from([(0, U256::from(10)), (1, U256::ZERO), (1000, U256::ZERO)]),
         keys: BTreeMap::from([(0, [pk; 4]), (1, [pk; 4]), (1000, [pk; 4])]),
         actions: BTreeMap::from([
             (0, vec![action(&k, 25_600), action(&k, 5_600)]),
@@ -30,9 +29,9 @@ fn end_to_end_and_export() {
     let i = fixture();
     let t = execute(&i).unwrap();
     assert_eq!(t.updates.len(), 3);
-    assert_eq!(unpack(t.updates[0].new, 0), 25_600);
-    assert_eq!(unpack(t.updates[0].new, 3), 99_999);
-    assert_eq!(unpack(t.updates[1].new, 0), 600);
+    assert_eq!(unpack(t.updates[0].claims, 0), 25_600);
+    assert_eq!(unpack(t.updates[0].claims, 3), 99_999);
+    assert_eq!(unpack(t.updates[1].claims, 0), 600);
     assert_eq!(t.public_values.as_slice().len(), 32);
     if let Ok(dir) = std::env::var("FIXTURE_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -46,25 +45,35 @@ fn end_to_end_and_export() {
             serde_json::to_vec_pretty(&t).unwrap(),
         )
         .unwrap();
-        std::fs::write(format!("{dir}/encoding.json"),serde_json::to_vec_pretty(&serde_json::json!({"commitment":t.public_values,"payload":format!("0x{}",hex::encode(&t.payload)),"oldWord":format!("{:#066x}",t.updates[0].old),"keyHash":t.updates[0].keys_hash})).unwrap()).unwrap();
+        std::fs::write(format!("{dir}/encoding.json"),serde_json::to_vec_pretty(&serde_json::json!({"commitment":t.public_values,"payload":format!("0x{}",hex::encode(&t.payload)),"keyHash":t.updates[0].keys_hash})).unwrap()).unwrap();
     }
 }
 #[test]
-fn old_words_keys_and_domain_are_bound() {
+fn untrusted_guest_input_is_checked_independently() {
     let i = fixture();
+    let raw = witness(&i).unwrap();
     let t = execute(&i).unwrap();
-    let mut j = i.clone();
-    j.chain_id += U256::from(1);
-    assert_ne!(statement(&j, &t.updates), t.public_values);
-    j = i.clone();
-    j.rollup = Address::ZERO;
-    assert_ne!(statement(&j, &t.updates), t.public_values);
-    let mut u = t.updates.clone();
-    u[0].old += U256::from(1);
-    assert_ne!(statement(&i, &u), t.public_values);
-    u = t.updates.clone();
-    u[0].keys_hash = B256::ZERO;
-    assert_ne!(statement(&i, &u), t.public_values);
+    assert_eq!(digest(&raw).unwrap(), t.public_values);
+    assert_eq!(raw.len(), 52 + 4 * 113);
+    for offset in [0, 32, 52 + 7] {
+        let mut changed = raw.clone();
+        changed[offset] ^= 1;
+        assert_ne!(digest(&changed).unwrap(), t.public_values);
+    }
+    for offset in [52, 60, 92, 100, 101] {
+        let mut changed = raw.clone();
+        changed[offset] ^= 1;
+        assert!(digest(&changed).is_err());
+    }
+    let mut repeated = raw.clone();
+    repeated.extend_from_slice(&raw[52..165]);
+    assert!(digest(&repeated).is_err());
+    repeated.truncate(raw.len());
+    repeated[165..278].copy_from_slice(&raw[52..165]);
+    assert!(digest(&repeated).is_err());
+    for end in [0, 51, 52, raw.len() - 1] {
+        assert!(digest(&raw[..end]).is_err());
+    }
 }
 #[test]
 fn grouping_and_sub_wh_precision() {
@@ -74,7 +83,7 @@ fn grouping_and_sub_wh_precision() {
     i = fixture();
     i.actions.retain(|m, _| *m == 4);
     let t = execute(&i).unwrap();
-    assert_eq!(unpack(t.updates[0].new, 0), 600);
+    assert_eq!(unpack(t.updates[0].claims, 0), 600);
 }
 
 #[test]
@@ -86,37 +95,47 @@ fn rejects_id_beyond_slot_capacity() {
 }
 
 #[test]
-fn all_transition_fields_are_bound() {
+fn statement_matches_independent_encoding() {
     let i = fixture();
     let t = execute(&i).unwrap();
-    for field in 0..3 {
-        let mut changed = t.updates.clone();
-        match field {
-            0 => changed[0].slot += 1,
-            1 => changed[0].new += U256::from(1),
-            _ => {
-                changed.pop();
+    let mut bytes = i.chain_id.to_be_bytes::<32>().to_vec();
+    bytes.extend(i.rollup.as_slice());
+    for u in &t.updates {
+        let mut keys = [0u8; 128];
+        for lane in 0..4 {
+            if i.actions.contains_key(&(4 * u.slot + lane)) {
+                let start = lane as usize * 32;
+                keys[start..start + 32].copy_from_slice(i.keys[&u.slot][lane as usize].as_slice());
             }
         }
-        assert_ne!(statement(&i, &changed), t.public_values);
+        bytes.extend((u.slot as u32).to_be_bytes());
+        bytes.extend(u.claims.to_be_bytes::<32>());
+        bytes.extend(alloy_primitives::keccak256(keys).0);
     }
+    assert_eq!(t.public_values, alloy_primitives::keccak256(bytes));
 }
-
 #[test]
 fn four_byte_slot_boundary_is_preserved() {
     for slot in [0x01020304_u64, MAX_SLOT] {
-        let update = Update {
-            slot,
-            old: U256::ZERO,
-            new: U256::from(1),
-            keys_hash: B256::ZERO,
-        };
-        let payload = encode(&[update]);
-        assert_eq!(payload.len(), 36);
-        assert_eq!(&payload[..4], &(slot as u32).to_be_bytes());
+        let mut i = fixture();
+        let k = i.keys[&0];
+        i.keys.insert(slot, k);
+        let mut actions = BTreeMap::new();
+        for lane in 0..4 {
+            actions.insert(
+                slot * 4 + lane,
+                vec![action(&SigningKey::from_bytes(&[42; 32]), u64::MAX - lane)],
+            );
+        }
+        i.actions = actions;
+        let t = execute(&i).unwrap();
+        assert_eq!(t.payload.len(), 36);
+        assert_eq!(&t.payload[..4], &(slot as u32).to_be_bytes());
+        for lane in 0..4 {
+            assert_eq!(unpack(t.updates[0].claims, lane), u64::MAX - lane);
+        }
     }
 }
-
 #[test]
 fn duplicates_reordering_and_skips_converge() {
     let key = SigningKey::from_bytes(&[42; 32]);
@@ -128,13 +147,11 @@ fn duplicates_reordering_and_skips_converge() {
         action(&key, u64::MAX),
     ]);
     let t = execute(&input).unwrap();
-    assert_eq!(unpack(t.updates[0].new, 0), u64::MAX);
+    assert_eq!(unpack(t.updates[0].claims, 0), u64::MAX);
     input.actions.get_mut(&0).unwrap().reverse();
     assert_eq!(execute(&input).unwrap().public_values, t.public_values);
-    for update in t.updates {
-        input.words.insert(update.slot, update.new);
-    }
-    assert_eq!(execute(&input).unwrap_err(), "no state changes");
+    input.actions.insert(0, vec![action(&key, 0)]);
+    assert!(execute(&input).is_err());
 }
 #[test]
 fn signed_domain_and_key_are_required() {

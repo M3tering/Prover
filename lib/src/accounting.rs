@@ -1,39 +1,36 @@
-//! Format 0 authenticates an absolute register. All nine bytes are signed.
-use crate::SignedAction;
+//! Format zero signs the prefix and an absolute big-endian mWh register.
 use ed25519_dalek::{Signature, VerifyingKey};
 
 pub const FORMAT: u8 = 0;
 
-pub fn total(message: &str) -> Result<u64, String> {
-    let bytes = hex::decode(message.strip_prefix("0x").unwrap_or(message))
+pub fn message(value: &str) -> Result<[u8; 9], String> {
+    let mut bytes = [0; 9];
+    hex::decode_to_slice(value.strip_prefix("0x").unwrap_or(value), &mut bytes)
         .map_err(|_| "invalid message hex")?;
-    if bytes.len() != 9 || bytes[0] != FORMAT {
-        return Err("expected format 0 and a uint64 mWh register".into());
+    if bytes[0] != FORMAT {
+        return Err("unsupported register format".into());
     }
-    Ok(u64::from_be_bytes(bytes[1..].try_into().unwrap()))
+    Ok(bytes)
 }
 
-/// An invalid witness fails the proof. Ingestion filters bad readings before
-/// scheduling, then selects the greatest valid register for each meter.
-pub fn apply(account: u64, public_key: [u8; 32], actions: &[SignedAction]) -> Result<u64, String> {
-    let key = VerifyingKey::from_bytes(&public_key).map_err(|_| "invalid public key")?;
-    let mut highest = account;
-    for action in actions {
-        let value = total(&action.message)?;
-        let signature = hex::decode(
-            action
-                .signature
-                .strip_prefix("0x")
-                .unwrap_or(&action.signature),
-        )
-        .map_err(|_| "invalid signature hex")?;
-        let signature =
-            Signature::from_slice(&signature).map_err(|_| "invalid signature length")?;
-        let mut message = [FORMAT; 9];
-        message[1..].copy_from_slice(&value.to_be_bytes());
-        key.verify_strict(&message, &signature)
-            .map_err(|_| "invalid signature")?;
-        highest = highest.max(value);
+pub fn total(value: &str) -> Result<u64, String> {
+    Ok(u64::from_be_bytes(message(value)?[1..].try_into().unwrap()))
+}
+
+pub fn verify(key: &[u8; 32], message: &[u8], signature: &[u8]) -> Result<u64, &'static str> {
+    if message.len() != 9 || message[0] != FORMAT {
+        return Err("expected format zero and a uint64 register");
     }
-    Ok(highest)
+    let value = u64::from_be_bytes(message[1..].try_into().unwrap());
+    if value == 0 || *key == [0; 32] {
+        return Err("empty claim or unregistered meter");
+    }
+    VerifyingKey::from_bytes(key)
+        .map_err(|_| "invalid public key")?
+        .verify_strict(
+            message,
+            &Signature::from_slice(signature).map_err(|_| "signature length")?,
+        )
+        .map_err(|_| "invalid signature")?;
+    Ok(value)
 }

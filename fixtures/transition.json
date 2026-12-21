@@ -1,22 +1,19 @@
 {
-  "public_values": "0x1fcb99863e19d21dd81db48ea8843433fba7a17ec849d6c73712c5c3f0b390fc",
+  "public_values": "0x3a3ba32c2144701ac2a43935fa8bedd0eb963dea0f7a86885aa928db243f196a",
   "updates": [
     {
       "slot": 0,
-      "old": "0xa",
-      "new": "0x1869f000000000000000000000000000000000000000000006400",
+      "claims": "0x1869f000000000000000000000000000000000000000000006400",
       "keys_hash": "0x2c9d00d7c02a560bb8ec98516bcec77cdae44c2ddbf1898eaaa716d327a06230"
     },
     {
       "slot": 1,
-      "old": "0x0",
-      "new": "0x258",
+      "claims": "0x258",
       "keys_hash": "0x7c177a109df34e91a57e7bdd09b93561a9e892ef7eea8bbdf6bf4b11ce148604"
     },
     {
       "slot": 1000,
-      "old": "0x0",
-      "new": "0x1b58",
+      "claims": "0x1b58",
       "keys_hash": "0x7c177a109df34e91a57e7bdd09b93561a9e892ef7eea8bbdf6bf4b11ce148604"
     }
   ],

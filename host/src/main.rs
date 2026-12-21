@@ -165,7 +165,6 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     let chain_id = quantity(&rpc.call("eth_chainId", json!([])).await?)?;
     let b = budget(quantity(&head["gasLimit"])?.try_into()?)?;
     println!("Conservative gas admission: at most {} reused words or {} fresh words (before MAX_SLOTS/action limits)", b.max_homogeneous(false,4096), b.max_homogeneous(true,4096));
-    let mut words = BTreeMap::new();
     let mut keys = BTreeMap::new();
     let mut costs = Vec::new();
     let word_count = rpc.view(rollup, "wordCount", tag.clone()).await?;
@@ -180,6 +179,24 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
         } else {
             U256::ZERO
         };
+        // Old words guide admission only. A competing update cannot invalidate a claim.
+        let mut useful = false;
+        for lane in 0..4 {
+            let id = slot * 4 + lane;
+            if let Some(readings) = pending.get(&id) {
+                if readings.iter().any(|a| {
+                    m3tering_protocol::accounting::total(&a.message)
+                        .is_ok_and(|value| value > transition::unpack(old, lane))
+                }) {
+                    useful = true;
+                } else {
+                    pending.remove(&id);
+                }
+            }
+        }
+        if !useful {
+            continue;
+        }
         costs.push(old);
         if !b.fits(&costs) {
             costs.pop();
@@ -201,15 +218,13 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
                 .to_be_bytes::<32>(),
             );
         }
-        words.insert(slot, old);
         keys.insert(slot, group);
     }
-    pending.retain(|m, _| words.contains_key(&(m / 4)));
+    pending.retain(|m, _| keys.contains_key(&(m / 4)));
     ensure!(!pending.is_empty(), "no actions fit gas budgets");
     let mut input = Input {
         chain_id,
         rollup,
-        words,
         keys,
         actions: pending,
     };
@@ -236,7 +251,6 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     if low < t.updates.len() {
         let last = t.updates[low - 1].slot;
         input.actions.retain(|id, _| id / 4 <= last);
-        input.words.retain(|slot, _| *slot <= last);
         input.keys.retain(|slot, _| *slot <= last);
         t = transition::execute(&input).map_err(|e| anyhow!(e))?;
     }
@@ -285,6 +299,7 @@ async fn preflight(rpc: &Rpc, input: &Input, t: &Transition) -> Result<()> {
         quantity(&rpc.call("eth_chainId", json!([])).await?)? == input.chain_id,
         "chain changed"
     );
+    let mut useful = false;
     for u in &t.updates {
         let current = if U256::from(u.slot) < word_count {
             rpc.view_arg(
@@ -297,11 +312,12 @@ async fn preflight(rpc: &Rpc, input: &Input, t: &Transition) -> Result<()> {
         } else {
             U256::ZERO
         };
-        ensure!(current == u.old, "old word changed");
         for pair in 0..4 {
-            if transition::unpack(u.old, pair as u64) == transition::unpack(u.new, pair as u64) {
+            let claim = transition::unpack(u.claims, pair as u64);
+            if claim == 0 {
                 continue;
             }
+            useful |= claim > transition::unpack(current, pair as u64);
             ensure!(
                 B256::from(
                     rpc.view_arg(
@@ -317,6 +333,7 @@ async fn preflight(rpc: &Rpc, input: &Input, t: &Transition) -> Result<()> {
             );
         }
     }
+    ensure!(useful, "all claims already covered");
     Ok(())
 }
 async fn funding(rpc: &Rpc, signer: Address, gas: u64) -> Result<(u128, u128)> {
@@ -574,7 +591,7 @@ async fn prove_and_send(
         "deployed program key differs from prover guest"
     );
     let mut stdin = SP1Stdin::new();
-    stdin.write(input);
+    stdin.write_slice(&transition::witness(input).map_err(|e| anyhow!(e))?);
     let proof = network_proof(
         &client,
         &pk,
@@ -829,7 +846,7 @@ async fn reconcile(input: &Input, t: &Transition) -> Result<()> {
         let Some(update) = t.updates.iter().find(|u| u.slot == id / 4) else {
             continue;
         };
-        let account = transition::unpack(update.new, id % 4);
+        let account = transition::unpack(update.claims, id % 4);
         for action in actions {
             if m3tering_protocol::accounting::total(&action.message).map_err(|e| anyhow!(e))?
                 <= account
@@ -852,7 +869,7 @@ async fn execute_fixture() -> Result<()> {
     let pk = client.setup(elf.clone()).await?;
     println!("Program verification key: {}", pk.verifying_key().bytes32());
     let mut stdin = SP1Stdin::new();
-    stdin.write(&input);
+    stdin.write_slice(&transition::witness(&input).map_err(|e| anyhow!(e))?);
     let (public, report) = client
         .execute(elf, stdin)
         .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
