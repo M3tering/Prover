@@ -92,7 +92,7 @@ test('restart honors the completed batch interval while a paid attempt recovers 
 })
 
 test('finalized coverage of every claim retires an unsubmitted proof', async t => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(),'register-race-'))
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(),'account-race-'))
   const root = path.join(temp,'batches'), batch = path.join(root,'original')
   fs.mkdirSync(batch,{recursive:true})
   const save = (name, value) => fs.writeFileSync(path.join(batch,name),JSON.stringify(value))

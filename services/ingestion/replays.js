@@ -2,7 +2,7 @@
 
 // A replacement at the same total supersedes the old signature, including
 // when a key is later rotated back. Never suppress a different signature.
-function register(action) {
+function accountCacheKey(action) {
   return action.m3ter_id + ':' + action.energy
 }
 
@@ -30,7 +30,7 @@ class ReplayCache {
 
   remember(action) {
     if (!this.limit) return
-    const id = register(action)
+    const id = accountCacheKey(action)
     if (this.entries.size >= this.limit && !this.entries.has(id)) {
       // Evict in chunks to avoid rescanning deleted slots for every insert.
       const oldest = this.entries.keys()
@@ -45,7 +45,7 @@ class ReplayCache {
     const unseen = new Map()
     for (const action of actions) {
       const id = key(action)
-      const hit = this.entries.get(register(action))
+      const hit = this.entries.get(accountCacheKey(action))
       if (hit && hit.expires > now && hit.payload === id) {
         this.hits.memory++
         counts.duplicates++
@@ -59,7 +59,7 @@ class ReplayCache {
 
     // One indexed lookup per distinct meter/total, in one DB round trip.
     // Inherited signatures have to be checked against the child's current key.
-    const probes = [...new Map([...unseen.values()].map(a => [register(a), a])).values()]
+    const probes = [...new Map([...unseen.values()].map(a => [accountCacheKey(a), a])).values()]
     const stored = await db.any(`SELECT k.meter AS m3ter_id,k.energy,p.message,p.signature
       FROM unnest($1::bigint[], $2::numeric[]) AS k(meter,energy)
       CROSS JOIN LATERAL (

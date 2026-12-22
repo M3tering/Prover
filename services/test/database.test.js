@@ -6,6 +6,8 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
  const pgp=require('pg-promise')(), db=pgp(process.env.TEST_DATABASE_URL)
  try {
   await db.task(c=>new MigrationManager(c,require('path').join(__dirname,'../db/migrations')).runMigrations())
+  assert.equal((await db.one("SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid='m3ter_payloads'::regclass AND conname='account_range'")).n,1)
+  assert.equal((await db.one("SELECT count(*)::int AS n FROM pg_indexes WHERE tablename='m3ter_payloads' AND indexname IN ('unique_meter_account','pending_accounts')")).n,2)
   await db.none('TRUNCATE m3ter_payloads')
   const secret=new Uint8Array(32).fill(45),key=Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
   function action(n, signer = secret) {

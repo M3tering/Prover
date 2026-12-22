@@ -5,7 +5,7 @@ const { createHash, createPrivateKey, createPublicKey, sign } = require('node:cr
 const words = Number(process.argv[2])
 const lanes = Number(process.argv[3])
 if (!Number.isInteger(words) || words < 1 || words > 4096 || ![1, 2, 3, 4].includes(lanes)) {
-  throw Error('usage: node ops/register-fixture.cjs <words 1..4096> <lanes 1..4>')
+  throw Error('usage: node ops/account-fixture.cjs <words 1..4096> <lanes 1..4>')
 }
 const input = { chain_id: '0x1', rollup: '0x' + '11'.repeat(20), keys: {}, actions: {} }
 for (let slot = 0; slot < words; slot++) {

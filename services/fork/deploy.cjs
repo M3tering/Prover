@@ -14,7 +14,7 @@ const { identity, exclusive, batchRoot } = require('./target.cjs')
 const { unresolved } = require('../proving/scheduler')
 const coder = AbiCoder.defaultAbiCoder()
 
-function registers(records) {
+function decodeAccounts(records) {
   const data = Buffer.from(getBytes(records)),
     meters = {}
   if (data.length % 36) throw Error('Invalid genesis records')
@@ -171,7 +171,7 @@ async function advance(db, provider, manifest) {
       })
     )
       throw Error('Missing authenticated Forked receipt')
-    const meters = registers(records)
+    const meters = decodeAccounts(records)
     await session.tx(async (t) => {
       // Retain every signed message. Readings beyond the fork point must be
       // validated again against keys their owners register on the child.
@@ -194,4 +194,4 @@ async function advance(db, provider, manifest) {
     })
   })
 }
-module.exports = { registers, fresh, preflight, stage, advance }
+module.exports = { decodeAccounts, fresh, preflight, stage, advance }

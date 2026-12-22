@@ -56,8 +56,8 @@ test('paid-attempt marker blocks fresh proving across restart until completion',
   assert.deepEqual(unresolved(root),['batch']);fs.writeFileSync(path.join(dir,'complete.json'),'{}');assert.deepEqual(unresolved(root),[])
   fs.rmSync(root,{recursive:true})
 })
-test('shared register fixture matches Console and Solidity', () => {
-  const v = require('../../fixtures/register.json')
+test('shared account fixture matches Console and Solidity', () => {
+  const v = require('../../fixtures/account.json')
   const action = decode({m3ter_id:7,message:v.message+v.signature})
   authenticate(action,v.key)
   assert.equal(action.energy.toString(),v.total)

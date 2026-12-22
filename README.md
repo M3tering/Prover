@@ -1,12 +1,12 @@
 # 🧮 M3tering Prover · Dénoncer
 
-The prover verifies Ed25519 signatures over cumulative energy registers and commits the greatest authenticated total for each meter to the [Rollup](https://github.com/M3tering/Rollup/tree/denoncer). The SP1 guest checks one signed maximum per claimed meter. An untrusted host cannot manufacture energy by repeating a reading.
+The prover verifies Ed25519 signatures over lifetime accounts and commits the greatest authenticated total for each meter to the [Rollup](https://github.com/M3tering/Rollup/tree/denoncer). The SP1 guest checks one signed maximum per claimed meter. An untrusted host cannot manufacture energy by repeating a reading.
 
-## How a register advances
+## How a lifetime account advances
 
-Format zero signs exactly nine bytes. Sign the byte `00` and the unsigned big-endian uint64 cumulative total in milliwatt-hours. The prefix is part of the signature. Later formats use different prefixes. The meter ID, transport and optional extensions are outside the signed bytes. Each meter needs a dedicated key tied to its ID in the Rollup. See the [test vector](fixtures/register.json).
+Format zero signs exactly nine bytes. Sign the byte `00` and the unsigned big-endian uint64 cumulative total in milliwatt-hours. The prefix is part of the signature. Later formats use different prefixes. The meter ID, transport and optional extensions are outside the signed bytes. Each meter needs a dedicated key tied to its ID in the Rollup. See the [test vector](fixtures/account.json).
 
-For example, readings of 600, 1250, 900 and 1250 mWh settle to 1250 mWh in any order. No intermediate evidence or rounding is required. Hardware must persist its cumulative register across reboots. An erroneously signed high total cannot be rolled back through normal submissions.
+For example, readings of 600, 1250, 900 and 1250 mWh settle to 1250 mWh in any order. No intermediate evidence or rounding is required. Hardware must persist its lifetime account across reboots. An erroneously signed high total cannot be rolled back through normal submissions.
 
 The intake API authenticates readings before storage. PostgreSQL uses exact decimal integers to preserve the entire uint64 range. The scheduler checks keys again, selects one maximum per meter and applies the proving and transaction budgets. A cold node needs only the current Rollup and a rebroadcast reading. The worker runs the SP1 guest locally before requesting a network proof.
 
@@ -25,8 +25,8 @@ With the default current gas model and 15 million gas budgets, initial admission
 To measure a dense batch without a wallet or a proof purchase, run the following on a machine with sufficient shared memory. The higher cycle limit applies only to this command. Use `647 1` for one claim per slot.
 
 ```sh
-node ops/register-fixture.cjs 647 4 > /tmp/denoncer-registers.json
-SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-registers.json MAX_PROVER_CYCLES=500000000 \
+node ops/account-fixture.cjs 647 4 > /tmp/denoncer-accounts.json
+SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-accounts.json MAX_PROVER_CYCLES=500000000 \
   cargo run --locked -p m3tering-prover --features proving -- execute-fixture
 ```
 
@@ -96,9 +96,9 @@ The endpoint also accepts an array. A `202` response reports how many entries we
 
 All three transports share a replay filter. It groups identical signed readings within each batch and checks a cache of up to 131,072 entries for up to two hours. Cache misses use one indexed PostgreSQL query per batch. Only the same meter ID, signed message and signature count as an exact replay. A different signature at the same total still goes through validation, so a rotated key can replace a stale signature. The worker rechecks signatures against finalized keys before proving.
 
-The cache resets on restart or Rollup change. `GET /health` reports `replayHits.memory` and `replayHits.database` since startup. A duplicate response can outlive a commit. Retire a reading only once the finalized register reaches its total.
+The cache resets on restart or Rollup change. `GET /health` reports `replayHits.memory` and `replayHits.database` since startup. A duplicate response can outlive a commit. Retire a reading only once the finalized account reaches its total.
 
-Use `./node pending` to compare queued readings with current registers. Use `./node logs worker` to follow a batch. The worker resumes saved proof requests after interruptions. If SP1 confirms that execution succeeded but proving failed, the worker can buy one replacement after rechecking the readings. If recovery needs operator review, `./node status` identifies the attempt. Back up PostgreSQL with `./node backup` and preserve the Docker `proofs` volume alongside it.
+Use `./node pending` to compare queued readings with current accounts. Use `./node logs worker` to follow a batch. The worker resumes saved proof requests after interruptions. If SP1 confirms that execution succeeded but proving failed, the worker can buy one replacement after rechecking the readings. If recovery needs operator review, `./node status` identifies the attempt. Back up PostgreSQL with `./node backup` and preserve the Docker `proofs` volume alongside it.
 
 The Streamr subscriber keeps a direct connection to the configured stream. The SDK's telemetry and WebSocket listener are disabled. The connection cleanup threshold is 16. Streamr can retain additional peers for active network operations, and discovery and routing still consume bandwidth between deliveries.
 
@@ -129,7 +129,7 @@ The Rollup packs four meters into each 32-byte storage word. For a meter ID, rea
 
 Batch calldata contains sorted 36-byte records, each a four-byte slot and a 32-byte claim word. Both are big-endian. Zero lanes are omitted claims. The statement hashes `chainId[32] || rollup[20] || (slot[4] || claims[32] || keysHash[32]) ...` with Keccak-256. Each keysHash covers four concatenated keys in increasing meter ID order with 32 zero bytes for each omitted lane. See the [encoding fixture](fixtures/encoding.json).
 
-Indexers should use `StateCommitted(bytes updates)`. This event contains the full resulting words in the same record format, including preserved registers. A fully covered batch succeeds silently. A direct submission must strictly advance its register.
+Indexers should use `StateCommitted(bytes updates)`. This event contains the full resulting words in the same record format, including preserved accounts. A fully covered batch succeeds silently. A direct submission must strictly advance its account.
 
 ## Optional Waku ingestion
 
@@ -139,4 +139,4 @@ Each prover may run its own Logos Delivery v0.41.1 Edge client and use public Fi
 logosdeliverynode --entry-layer=messaging --mode=Edge --preset=logos.test --reliability=false --rest=true --rest-address=127.0.0.1 --rest-port=8645
 ```
 
-The example binds REST for a client running alongside the API in the same network namespace. Set `WAKU_CONTENT_TOPIC` consistently for the deployment (default `/m3tering/1/actions/raw`). Each message contains an eight-byte big-endian meter ID followed by up to 100 signed 73-byte readings for that meter. The API filters exact replays before checking signatures and cumulative totals. The Sepolia deployment uses the public `logos.test` preset on both ends. After processing a Waku batch, `GET /health` includes `wakuLastIngest` with its UTC time, Waku message hash, meter ID and counts of new, duplicate and discarded actions for the latest ingestion chunk. This field resets when the API restarts. The API reports its Waku state in `/health` and retries local edge failures independently of HTTPS and Streamr. A configured topic requires available Filter service peers. Publishers retain and resend pending actions until the finalized Rollup register advances. [Logos Delivery release](https://github.com/logos-messaging/logos-delivery/releases/tag/v0.41.1)
+The example binds REST for a client running alongside the API in the same network namespace. Set `WAKU_CONTENT_TOPIC` consistently for the deployment (default `/m3tering/1/actions/raw`). Each message contains an eight-byte big-endian meter ID followed by up to 100 signed 73-byte readings for that meter. The API filters exact replays before checking signatures and cumulative totals. The Sepolia deployment uses the public `logos.test` preset on both ends. After processing a Waku batch, `GET /health` includes `wakuLastIngest` with its UTC time, Waku message hash, meter ID and counts of new, duplicate and discarded actions for the latest ingestion chunk. This field resets when the API restarts. The API reports its Waku state in `/health` and retries local edge failures independently of HTTPS and Streamr. A configured topic requires available Filter service peers. Publishers retain and resend pending actions until the finalized Rollup account advances. [Logos Delivery release](https://github.com/logos-messaging/logos-delivery/releases/tag/v0.41.1)

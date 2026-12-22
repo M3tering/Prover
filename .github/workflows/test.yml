@@ -38,15 +38,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.16.0'
-      - name: Execute authenticated fixture and scaled register batches without buying proofs
+      - name: Execute authenticated fixture and scaled account batches without buying proofs
         env:
           SP1_ELF: elf/m3tering-program
           WITNESS_FILE: fixtures/input.json
           MAX_PROVER_CYCLES: '500000000'
         run: |
           set -o pipefail
-          node ops/register-fixture.cjs 647 1 > "$RUNNER_TEMP/sparse.json"
-          node ops/register-fixture.cjs 647 4 > "$RUNNER_TEMP/dense.json"
+          node ops/account-fixture.cjs 647 1 > "$RUNNER_TEMP/sparse.json"
+          node ops/account-fixture.cjs 647 4 > "$RUNNER_TEMP/dense.json"
           target/debug/m3tering-prover execute-fixture "$RUNNER_TEMP/sparse.json" "$RUNNER_TEMP/dense.json" | tee execution.log
           key=$(jq -r .program_key release/program-build.json)
           grep -F "Program verification key: $key" execution.log

@@ -32,7 +32,7 @@ async function prepare(db, chain, limit = 10000) {
               row.signature !== reading.signature) throw Error('fields')
           authenticate(reading, key)
         } catch {
-          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason='invalid signed register for current key',checked_at=now() WHERE id=$1", [row.id])
+          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason='invalid signed account for current key',checked_at=now() WHERE id=$1", [row.id])
           continue
         }
         await tx.none("UPDATE m3ter_payloads SET queue_status='ready',reason=NULL,checked_at=now() WHERE id=$1", [row.id])

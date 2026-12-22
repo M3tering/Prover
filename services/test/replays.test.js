@@ -39,7 +39,7 @@ test('one cold database read, then no reads or RPCs across transports for identi
   await assert.rejects(ingest(db, { ...offline, rollup: 'child' }, a, 'https', 3, cache), /RPC offline/)
 })
 
-test('commit failure cannot poison the cache and invalid copies never claim a register', async () => {
+test('commit failure cannot poison the cache and invalid copies never claim an account', async () => {
   let fail = true, reads = 0, snapshots = 0, inserts = 0
   const db = {
     any: async () => { reads++; return [] },

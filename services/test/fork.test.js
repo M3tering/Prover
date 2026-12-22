@@ -4,7 +4,7 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const { Wallet, Interface, Transaction, getAddress, id } = require('ethers')
-const { registers, stage, advance } = require('../fork/deploy.cjs')
+const { decodeAccounts, stage, advance } = require('../fork/deploy.cjs')
 const { identity, withActive, exclusive, batchRoot } = require('../fork/target.cjs')
 const { discover } = require('../fork/snapshot.cjs')
 
@@ -75,7 +75,7 @@ test(
       blockHash: hash,
       records: '0x' + data.toString('hex')
     }
-    assert.deepEqual(registers(snap.records), { 32: '20', 33: '99' })
+    assert.deepEqual(decodeAccounts(snap.records), { 32: '20', 33: '99' })
     let receipt = null,
       finalized = 101,
       seen = []

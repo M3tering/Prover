@@ -110,7 +110,7 @@ async function ingest(db, chain, items, source, max = 1000, replays = new Replay
           continue
         }
         if (!prior.is_verified) {
-          // A rotated key can authenticate the same register as the previous key.
+          // A rotated key can authenticate the same account as the previous key.
           try { authenticate(prior, action.key); counts.duplicates += action.copies; continue }
           catch (error) { if (!(error instanceof InvalidPayload)) throw error }
           if (prior.inherited_from) await tx.none('INSERT INTO displaced_fork_payloads(parent,payload) SELECT inherited_from,to_jsonb(p) FROM m3ter_payloads p WHERE id=$1',prior.id)
