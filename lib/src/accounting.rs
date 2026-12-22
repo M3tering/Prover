@@ -1,4 +1,4 @@
-//! Format zero signs the prefix and an absolute big-endian mWh register.
+//! Format zero signs the prefix and the lifetime account in big-endian mWh.
 use ed25519_dalek::{Signature, VerifyingKey};
 
 pub const FORMAT: u8 = 0;
@@ -8,7 +8,7 @@ pub fn message(value: &str) -> Result<[u8; 9], String> {
     hex::decode_to_slice(value.strip_prefix("0x").unwrap_or(value), &mut bytes)
         .map_err(|_| "invalid message hex")?;
     if bytes[0] != FORMAT {
-        return Err("unsupported register format".into());
+        return Err("unsupported account format".into());
     }
     Ok(bytes)
 }
@@ -19,7 +19,7 @@ pub fn total(value: &str) -> Result<u64, String> {
 
 pub fn verify(key: &[u8; 32], message: &[u8], signature: &[u8]) -> Result<u64, &'static str> {
     if message.len() != 9 || message[0] != FORMAT {
-        return Err("expected format zero and a uint64 register");
+        return Err("expected format zero and a uint64 account");
     }
     let value = u64::from_be_bytes(message[1..].try_into().unwrap());
     if value == 0 || *key == [0; 32] {

@@ -1,4 +1,4 @@
-//! State-independent proofs of signed meter registers.
+//! State-independent proofs of signed lifetime accounts.
 use crate::{accounting, SignedAction};
 use alloy_primitives::{keccak256, Address, B256, U256};
 use serde::{Deserialize, Serialize};
