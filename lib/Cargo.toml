@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-alloy-primitives = { workspace = true }
+alloy-primitives = { workspace = true, features = ["rlp"] }
+alloy-trie = { version = "=0.9.0", features = ["ethereum"] }
+alloy-rlp = { version = "=0.3.12", features = ["derive"] }
 serde = { workspace = true }
 hex = { workspace = true }
 ed25519-dalek = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }

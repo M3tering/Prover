@@ -10,6 +10,8 @@ m3tering-protocol = { path = "../lib" }
 alloy = { version = "1.0.13", features = ["full"] }
 alloy-sol-types = { workspace = true }
 alloy-primitives = { workspace = true }
+alloy-rlp = "=0.3.12"
+alloy-trie = { version = "=0.9.0", features = ["ethereum"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

@@ -1,3 +1,4 @@
+mod support;
 use alloy_primitives::{Address, B256, U256};
 use ed25519_dalek::{Signer, SigningKey};
 use m3tering_protocol::{transition::*, SignedAction};
@@ -12,26 +13,29 @@ fn action(k: &SigningKey, mwh: u64) -> SignedAction {
 fn fixture() -> Input {
     let k = SigningKey::from_bytes(&[42; 32]);
     let pk = B256::from(k.verifying_key().to_bytes());
-    Input {
+    let mut i = Input {
+        anchor: Default::default(),
         chain_id: U256::from(1),
         rollup: Address::repeat_byte(0x11),
         keys: BTreeMap::from([(0, [pk; 4]), (1, [pk; 4]), (1000, [pk; 4])]),
         actions: BTreeMap::from([
             (0, vec![action(&k, 25_600), action(&k, 5_600)]),
             (3, vec![action(&k, 99_999)]),
-            (4, vec![action(&k, 600)]),
+            (4, vec![action(&k, 1600)]),
             (4000, vec![action(&k, 7000)]),
         ]),
-    }
+    };
+    support::attach(&mut i);
+    i
 }
 #[test]
 fn end_to_end_and_export() {
     let i = fixture();
     let t = execute(&i).unwrap();
     assert_eq!(t.updates.len(), 3);
-    assert_eq!(unpack(t.updates[0].claims, 0), 25_600);
-    assert_eq!(unpack(t.updates[0].claims, 3), 99_999);
-    assert_eq!(unpack(t.updates[1].claims, 0), 600);
+    assert_eq!(unpack(t.updates[0].claims, 0), 25);
+    assert_eq!(unpack(t.updates[0].claims, 3), 99);
+    assert_eq!(unpack(t.updates[1].claims, 0), 1);
     assert_eq!(t.public_values.as_slice().len(), 32);
     if let Ok(dir) = std::env::var("FIXTURE_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -45,7 +49,7 @@ fn end_to_end_and_export() {
             serde_json::to_vec_pretty(&t).unwrap(),
         )
         .unwrap();
-        std::fs::write(format!("{dir}/encoding.json"),serde_json::to_vec_pretty(&serde_json::json!({"commitment":t.public_values,"payload":format!("0x{}",hex::encode(&t.payload)),"keyHash":t.updates[0].keys_hash})).unwrap()).unwrap();
+        std::fs::write(format!("{dir}/encoding.json"),serde_json::to_vec_pretty(&serde_json::json!({"commitment":t.public_values,"payload":format!("0x{}",hex::encode(&t.payload)),"anchor":i.anchor.number,"blockHash":alloy_primitives::keccak256(&i.anchor.header)})).unwrap()).unwrap();
     }
 }
 #[test]
@@ -54,26 +58,29 @@ fn untrusted_guest_input_is_checked_independently() {
     let raw = witness(&i).unwrap();
     let t = execute(&i).unwrap();
     assert_eq!(digest(&raw).unwrap(), t.public_values);
-    assert_eq!(raw.len(), 52 + 4 * 113);
-    for offset in [0, 32, 52 + 7] {
-        let mut changed = raw.clone();
-        changed[offset] ^= 1;
-        assert_ne!(digest(&changed).unwrap(), t.public_values);
-    }
-    for offset in [52, 60, 92, 100, 101] {
+    for offset in [32, 59, raw.len() - 1, raw.len() - 113, raw.len() - 73] {
         let mut changed = raw.clone();
         changed[offset] ^= 1;
         assert!(digest(&changed).is_err());
     }
     let mut repeated = raw.clone();
-    repeated.extend_from_slice(&raw[52..165]);
-    assert!(digest(&repeated).is_err());
-    repeated.truncate(raw.len());
-    repeated[165..278].copy_from_slice(&raw[52..165]);
+    repeated.extend_from_slice(&raw[raw.len() - 113..]);
     assert!(digest(&repeated).is_err());
     for end in [0, 51, 52, raw.len() - 1] {
         assert!(digest(&raw[..end]).is_err());
     }
+    let mut bad = i.clone();
+    bad.anchor.storage.insert(0, i.anchor.storage[&3].clone());
+    assert!(execute(&bad).is_err());
+    bad = i.clone();
+    bad.anchor.account_proof.clear();
+    assert!(execute(&bad).is_err());
+    bad = i.clone();
+    bad.anchor.storage.remove(&0);
+    assert!(execute(&bad).is_err());
+    bad = i.clone();
+    bad.chain_id += U256::from(1);
+    assert_ne!(execute(&bad).unwrap().public_values, t.public_values);
 }
 #[test]
 fn grouping_and_sub_wh_precision() {
@@ -83,7 +90,7 @@ fn grouping_and_sub_wh_precision() {
     i = fixture();
     i.actions.retain(|m, _| *m == 4);
     let t = execute(&i).unwrap();
-    assert_eq!(unpack(t.updates[0].claims, 0), 600);
+    assert_eq!(unpack(t.updates[0].claims, 0), 1);
 }
 
 #[test]
@@ -100,17 +107,10 @@ fn statement_matches_independent_encoding() {
     let t = execute(&i).unwrap();
     let mut bytes = i.chain_id.to_be_bytes::<32>().to_vec();
     bytes.extend(i.rollup.as_slice());
+    bytes.extend(alloy_primitives::keccak256(&i.anchor.header).0);
     for u in &t.updates {
-        let mut keys = [0u8; 128];
-        for lane in 0..4 {
-            if i.actions.contains_key(&(4 * u.slot + lane)) {
-                let start = lane as usize * 32;
-                keys[start..start + 32].copy_from_slice(i.keys[&u.slot][lane as usize].as_slice());
-            }
-        }
         bytes.extend((u.slot as u32).to_be_bytes());
-        bytes.extend(u.claims.to_be_bytes::<32>());
-        bytes.extend(alloy_primitives::keccak256(keys).0);
+        bytes.extend(&u.claims.to_be_bytes::<32>()[4..]);
     }
     assert_eq!(t.public_values, alloy_primitives::keccak256(bytes));
 }
@@ -128,11 +128,12 @@ fn four_byte_slot_boundary_is_preserved() {
             );
         }
         i.actions = actions;
+        support::attach(&mut i);
         let t = execute(&i).unwrap();
-        assert_eq!(t.payload.len(), 36);
+        assert_eq!(t.payload.len(), 32);
         assert_eq!(&t.payload[..4], &(slot as u32).to_be_bytes());
         for lane in 0..4 {
-            assert_eq!(unpack(t.updates[0].claims, lane), u64::MAX - lane);
+            assert_eq!(unpack(t.updates[0].claims, lane), (u64::MAX - lane) / 1000);
         }
     }
 }
@@ -147,7 +148,7 @@ fn duplicates_reordering_and_skips_converge() {
         action(&key, u64::MAX),
     ]);
     let t = execute(&input).unwrap();
-    assert_eq!(unpack(t.updates[0].claims, 0), u64::MAX);
+    assert_eq!(unpack(t.updates[0].claims, 0), u64::MAX / 1000);
     input.actions.get_mut(&0).unwrap().reverse();
     assert_eq!(execute(&input).unwrap().public_values, t.public_values);
     input.actions.insert(0, vec![action(&key, 0)]);
@@ -169,4 +170,14 @@ fn signed_domain_and_key_are_required() {
     assert!(execute(&input).is_err());
     input.keys.get_mut(&0).unwrap()[0] = B256::ZERO;
     assert!(execute(&input).is_err());
+}
+
+#[test]
+fn floor_only_after_selecting_the_signed_maximum() {
+    let mut i = fixture();
+    let key = SigningKey::from_bytes(&[42; 32]);
+    i.actions = BTreeMap::from([(0, vec![action(&key, 999)])]);
+    assert!(execute(&i).is_err());
+    i.actions.get_mut(&0).unwrap().push(action(&key, 1001));
+    assert_eq!(unpack(execute(&i).unwrap().updates[0].claims, 0), 1);
 }

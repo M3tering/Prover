@@ -7,7 +7,7 @@ const lanes = Number(process.argv[3])
 if (!Number.isInteger(words) || words < 1 || words > 4096 || ![1, 2, 3, 4].includes(lanes)) {
   throw Error('usage: node ops/account-fixture.cjs <words 1..4096> <lanes 1..4>')
 }
-const input = { chain_id: '0x1', rollup: '0x' + '11'.repeat(20), keys: {}, actions: {} }
+const input = { chain_id: '0x1', rollup: '0x' + '11'.repeat(20), anchor: {number:0,header:"0x",account:"0x",account_proof:[],storage:{}}, keys: {}, actions: {} }
 for (let slot = 0; slot < words; slot++) {
   input.keys[slot] = Array(4).fill('0x' + '00'.repeat(32))
   for (let lane = 0; lane < lanes; lane++) {
