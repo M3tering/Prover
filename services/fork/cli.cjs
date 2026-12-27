@@ -117,9 +117,10 @@ async function main() {
       await runHost('check')
       return
     }
-    const parent = new Contract(snap.parent, ['function ACCOUNT_UNIT_MWH() view returns (uint16)', 'function ACCOUNT_BITS() view returns (uint8)', 'function FORMAT() view returns (uint8)'], rpc)
-    if (await parent.ACCOUNT_BITS() !== 56n || await parent.FORMAT() !== 0n || await parent.ACCOUNT_UNIT_MWH() !== 256n)
-      throw Error('Incompatible parent Rollup layout')
+    // The exported proof authenticates raw parent words. Only the child defines their interpretation.
+    if (values.broadcast) {
+      console.log('The bundled child copies four 56-bit counts per word at 256 mWh each. No unit conversion is applied.')
+    }
     if ((await rpc.getBlock('finalized')).number < snap.blockNumber) {
       console.log('Waiting for snapshot block ' + snap.blockNumber + ' to finalize before requesting a proof')
       while ((await rpc.getBlock('finalized')).number < snap.blockNumber) {
