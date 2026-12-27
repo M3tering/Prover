@@ -1,3 +1,4 @@
+mod anchor;
 mod budget;
 mod fork;
 use alloy::{
@@ -20,7 +21,7 @@ use std::{
     str::FromStr,
 };
 
-sol! { function commitState(bytes updates, bytes proof); }
+sol! { function commitState(uint64 anchor, bytes updates, bytes proof); }
 #[derive(Clone)]
 struct Rpc {
     url: String,
@@ -98,14 +99,14 @@ fn required(name: &str) -> Result<String> {
 }
 fn budget(block_limit: u64) -> Result<budget::Budget> {
     let post_repricing = match std::env::var("GAS_SCHEDULE").as_deref() {
-        Ok("glamsterdam-model") => true,
-        Ok("current") | Err(_) => false,
+        Ok("glamsterdam-model") | Err(_) => true,
+        Ok("current") => false,
         _ => bail!("GAS_SCHEDULE must be current or glamsterdam-model"),
     };
-    let execution_limit = env_u64("EXECUTION_GAS_BUDGET", 15_000_000)?
+    let execution_limit = env_u64("EXECUTION_GAS_BUDGET", 16_777_216)?
         .min(16_777_216)
         .min(block_limit);
-    let total_limit = env_u64("TOTAL_GAS_BUDGET", 15_000_000)?
+    let total_limit = env_u64("TOTAL_GAS_BUDGET", 128_000_000)?
         .min(block_limit)
         .min(if post_repricing {
             u64::MAX
@@ -116,7 +117,7 @@ fn budget(block_limit: u64) -> Result<budget::Budget> {
         execution_limit,
         total_limit,
         fixed_execution: env_u64("FIXED_EXECUTION_ALLOWANCE", 1_500_000)?,
-        per_word_overhead: env_u64("PER_WORD_OVERHEAD_ALLOWANCE", 12_000)?,
+        per_word_overhead: env_u64("PER_WORD_OVERHEAD_ALLOWANCE", 1_800)?,
         post_repricing,
     })
 }
@@ -158,12 +159,27 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     ensure!(max > 0 && max <= 4096, "invalid MAX_SLOTS");
     let indices: BTreeSet<u64> = pending.keys().map(|m| m / 4).collect();
     let head = rpc
-        .call("eth_getBlockByNumber", json!(["latest", false]))
+        .call("eth_getBlockByNumber", json!(["finalized", false]))
         .await?;
     let read_hash: B256 = serde_json::from_value(head["hash"].clone())?;
     let tag = json!({"blockHash":read_hash,"requireCanonical":true});
     let chain_id = quantity(&rpc.call("eth_chainId", json!([])).await?)?;
-    let b = budget(quantity(&head["gasLimit"])?.try_into()?)?;
+    let mut b = budget(quantity(&head["gasLimit"])?.try_into()?)?;
+    ensure!(
+        rpc.view(rollup, "ACCOUNT_BITS", tag.clone()).await? == U256::from(56)
+            && rpc.view(rollup, "FORMAT", tag.clone()).await?.is_zero(),
+        "incompatible Rollup"
+    );
+    // A provider can impose a smaller simulation ceiling than the block gas limit.
+    // Probe GAS using an ephemeral override. Reserve headroom under this ceiling too.
+    if b.total_limit > b.execution_limit {
+        let gas=rpc.call("eth_call",json!([
+            {"to":rollup,"gas":format!("0x{:x}",b.total_limit)},"latest",{format!("{rollup}"):{"code":"0x5a5f5260205ff3"}}
+        ])).await?;
+        let available: u64 = quantity(&gas)?.try_into()?;
+        ensure!(available > 0, "RPC must support eth_call code overrides");
+        b.total_limit = b.total_limit.min(available);
+    }
     println!("Conservative gas admission: at most {} reused words or {} fresh words (before MAX_SLOTS/action limits)", b.max_homogeneous(false,4096), b.max_homogeneous(true,4096));
     let mut keys = BTreeMap::new();
     let mut costs = Vec::new();
@@ -189,7 +205,7 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
             if let Some(readings) = pending.get(&id) {
                 if readings.iter().any(|a| {
                     m3tering_protocol::accounting::total(&a.message)
-                        .is_ok_and(|value| value > transition::unpack(old, lane))
+                        .is_ok_and(|value| value / 1000 > transition::unpack(old, lane))
                 }) {
                     useful = true;
                 } else {
@@ -205,27 +221,20 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
             costs.pop();
             break;
         }
-        let mut group = [B256::ZERO; 4];
-        for pair in 0..4 {
-            if !pending.contains_key(&(slot * 4 + pair as u64)) {
-                continue;
-            }
-            group[pair] = B256::from(
-                rpc.view_arg(
-                    rollup,
-                    "publicKey(uint64)",
-                    U256::from(slot * 4 + pair as u64),
-                    tag.clone(),
-                )
-                .await?
-                .to_be_bytes::<32>(),
-            );
-        }
-        keys.insert(slot, group);
+        keys.insert(slot, [B256::ZERO; 4]);
     }
     pending.retain(|m, _| keys.contains_key(&(m / 4)));
     ensure!(!pending.is_empty(), "no actions fit gas budgets");
+    let anchor = anchor::capture(
+        rpc,
+        &head,
+        rollup,
+        pending.keys().copied().collect(),
+        &mut keys,
+    )
+    .await?;
     let mut input = Input {
+        anchor,
         chain_id,
         rollup,
         keys,
@@ -241,10 +250,10 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     // The conservative plan usually fits in full. Only bisect after a failed estimate.
     let mut count = high;
     while low < high {
-        let payload = &t.payload[..count * 36];
-        let fits = estimate_update_gas(rpc, rollup, payload, b)
+        let payload = &t.payload[..count * 32];
+        let fits = estimate_update_gas(rpc, rollup, input.anchor.number, payload, b)
             .await
-            .is_ok_and(|gas| gas <= b.total_limit.min(b.execution_limit));
+            .is_ok_and(|gas| gas <= b.total_limit);
         if fits {
             low = count;
         } else {
@@ -256,6 +265,7 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     if low < t.updates.len() {
         let last = t.updates[low - 1].slot;
         input.actions.retain(|id, _| id / 4 <= last);
+        input.anchor.storage.retain(|id, _| id / 4 <= last);
         input.keys.retain(|slot, _| *slot <= last);
         t = transition::execute(&input).map_err(|e| anyhow!(e))?;
     }
@@ -269,6 +279,7 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
 async fn estimate_update_gas(
     rpc: &Rpc,
     rollup: Address,
+    anchor: u64,
     payload: &[u8],
     b: budget::Budget,
 ) -> Result<u64> {
@@ -278,6 +289,7 @@ async fn estimate_update_gas(
         .to_be_bytes::<32>();
     let verifier = Address::from_slice(&verifier[12..]);
     let data = commitStateCall {
+        anchor,
         updates: payload.to_vec().into(),
         proof: vec![255u8; 356].into(),
     }
@@ -304,7 +316,22 @@ async fn preflight(rpc: &Rpc, input: &Input, t: &Transition) -> Result<()> {
         quantity(&rpc.call("eth_chainId", json!([])).await?)? == input.chain_id,
         "chain changed"
     );
-    let mut useful = false;
+    let height: u64 = quantity(&head["number"])?.try_into()?;
+    ensure!(
+        height >= input.anchor.number && height - input.anchor.number < 8191,
+        "anchor expired"
+    );
+    let canonical = rpc
+        .call(
+            "eth_getBlockByNumber",
+            json!([format!("0x{:x}", input.anchor.number), false]),
+        )
+        .await?;
+    ensure!(
+        serde_json::from_value::<B256>(canonical["hash"].clone())?
+            == keccak256(&input.anchor.header),
+        "anchor reorged"
+    );
     for u in &t.updates {
         let current = if U256::from(u.slot) < word_count {
             rpc.view_arg(
@@ -317,29 +344,14 @@ async fn preflight(rpc: &Rpc, input: &Input, t: &Transition) -> Result<()> {
         } else {
             U256::ZERO
         };
-        for pair in 0..4 {
-            let claim = transition::unpack(u.claims, pair as u64);
-            if claim == 0 {
-                continue;
-            }
-            useful |= claim > transition::unpack(current, pair as u64);
-            ensure!(
-                B256::from(
-                    rpc.view_arg(
-                        input.rollup,
-                        "publicKey(uint64)",
-                        U256::from(u.slot * 4 + pair as u64),
-                        tag.clone()
-                    )
-                    .await?
-                    .to_be_bytes::<32>()
-                ) == input.keys[&u.slot][pair],
-                "key rotated; rebuild proof"
-            );
+        if (current >> 224usize) <= U256::from(input.anchor.number)
+            && (0..4)
+                .any(|lane| transition::unpack(u.claims, lane) > transition::unpack(current, lane))
+        {
+            return Ok(());
         }
     }
-    ensure!(useful, "all claims already covered");
-    Ok(())
+    bail!("all claims covered or checkpointed")
 }
 async fn funding(rpc: &Rpc, signer: Address, gas: u64) -> Result<(u128, u128)> {
     let max_fee: u128 = required("MAX_FEE_PER_GAS_WEI")?.parse()?;
@@ -410,7 +422,7 @@ async fn network_proof(
         // Execute locally before requesting a paid proof. Compare complete public values.
         let execution = client
             .execute(elf, stdin.clone())
-            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
+            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 500_000_000)?)
             .calculate_gas(true)
             .await;
         if let Err(error) = &execution {
@@ -437,8 +449,8 @@ async fn network_proof(
             .checked_mul(110)
             .and_then(|v| v.checked_div(100))
             .ok_or_else(|| anyhow!("PGU overflow"))?;
-        if cycles > env_u64("MAX_PROVER_CYCLES", 100_000_000)?
-            || pgu > env_u64("MAX_PROVER_PGU", 100_000_000)?
+        if cycles > env_u64("MAX_PROVER_CYCLES", 500_000_000)?
+            || pgu > env_u64("MAX_PROVER_PGU", 500_000_000)?
         {
             if is_batch {
                 durable_json(
@@ -548,12 +560,13 @@ async fn prove_and_send(
     lock.try_lock_exclusive()
         .context("another prover batch is using this wallet")?;
     if out.join("transaction.json").exists() {
-        return recover_transaction(rpc, input, t, out).await;
+        return recover_transaction(rpc, input, out).await;
     }
     preflight(rpc, input, t).await?;
-    let estimated = estimate_update_gas(rpc, input.rollup, &t.payload, b).await?;
+    let estimated =
+        estimate_update_gas(rpc, input.rollup, input.anchor.number, &t.payload, b).await?;
     ensure!(
-        estimated <= b.total_limit.min(b.execution_limit),
+        estimated <= b.total_limit,
         "live gas estimate now exceeds budget; do not buy a proof"
     );
     funding(rpc, signer.address(), estimated).await?;
@@ -614,6 +627,7 @@ async fn prove_and_send(
     .await?;
     preflight(rpc, input, t).await?;
     let data = commitStateCall {
+        anchor: input.anchor.number,
         updates: t.payload.clone().into(),
         proof: proof.bytes().into(),
     }
@@ -674,8 +688,8 @@ async fn prove_and_send(
     )?;
     println!("Committed {}", receipt.transaction_hash);
     if std::env::var_os("ACTIONS_FILE").is_none() {
-        // Only mark the selected messages consumed, and only after a successful,
-        // still-canonical confirmed receipt. No new proof => no DB mutation.
+        // A receipt can contain skipped words. Only the scheduler consumes
+        // rows, based on the actual finalized accounts on the next pass.
         let number = receipt
             .block_number
             .ok_or_else(|| anyhow!("receipt missing block number"))?;
@@ -689,7 +703,6 @@ async fn prove_and_send(
             Some(serde_json::from_value::<B256>(canonical["hash"].clone())?) == receipt.block_hash,
             "receipt reorged before database reconciliation"
         );
-        reconcile(input, t).await?;
     }
     std::fs::write(
         out.join("complete.json"),
@@ -788,7 +801,7 @@ fn durable_json(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 #[cfg(feature = "proving")]
-async fn recover_transaction(rpc: &Rpc, input: &Input, t: &Transition, out: &Path) -> Result<()> {
+async fn recover_transaction(rpc: &Rpc, input: &Input, out: &Path) -> Result<()> {
     ensure!(
         quantity(&rpc.call("eth_chainId", json!([])).await?)? == input.chain_id,
         "wrong recovery chain"
@@ -830,38 +843,10 @@ async fn recover_transaction(rpc: &Rpc, input: &Input, t: &Transition, out: &Pat
         out.join("receipt.json"),
         serde_json::to_vec_pretty(&receipt)?,
     )?;
-    if std::env::var_os("ACTIONS_FILE").is_none() {
-        reconcile(input, t).await?;
-    }
     if !out.join("complete.json").exists() {
         durable_json(&out.join("complete.json"), &json!({"transaction":hash}))?;
     }
     println!("Recovered committed transaction {hash}");
-    Ok(())
-}
-#[cfg(feature = "proving")]
-async fn reconcile(input: &Input, t: &Transition) -> Result<()> {
-    let (mut client, connection) =
-        tokio_postgres::connect(&required("DATABASE_URL")?, tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let transaction = client.transaction().await?;
-    for (id, actions) in &input.actions {
-        let Some(update) = t.updates.iter().find(|u| u.slot == id / 4) else {
-            continue;
-        };
-        let account = transition::unpack(update.claims, id % 4);
-        for action in actions {
-            if m3tering_protocol::accounting::total(&action.message).map_err(|e| anyhow!(e))?
-                <= account
-            {
-                let id = i64::try_from(*id)?;
-                transaction.execute("UPDATE m3ter_payloads SET is_verified=true WHERE m3ter_id=$1 AND message=$2 AND signature=$3 AND is_verified=false",&[&id,&action.message,&action.signature]).await?;
-            }
-        }
-    }
-    transaction.commit().await?;
     Ok(())
 }
 #[cfg(feature = "proving")]
@@ -884,7 +869,7 @@ async fn execute_fixture() -> Result<()> {
         stdin.write_slice(&transition::witness(&input).map_err(|e| anyhow!(e))?);
         let (public, report) = client
             .execute(elf.clone(), stdin)
-            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 100_000_000)?)
+            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 500_000_000)?)
             .calculate_gas(true)
             .await?;
         ensure!(

@@ -6,33 +6,36 @@ The prover verifies Ed25519 signatures over lifetime accounts and commits the gr
 
 Format zero signs exactly nine bytes. Sign the byte `00` and the unsigned big-endian uint64 cumulative total in milliwatt-hours. The prefix is part of the signature. Later formats use different prefixes. The meter ID, transport and optional extensions are outside the signed bytes. Each meter needs a dedicated key tied to its ID in the Rollup. See the [test vector](fixtures/account.json).
 
-For example, readings of 600, 1250, 900 and 1250 mWh settle to 1250 mWh in any order. No intermediate evidence or rounding is required. Hardware must persist its lifetime account across reboots. An erroneously signed high total cannot be rolled back through normal submissions.
+For example, readings of 600, 1,250, 900 and 1,250 mWh settle to **1 Wh** in any order. The meter retains the precise cumulative total. At 2,000 mWh the account advances to 2 Wh. Hardware must persist its total across reboots. An erroneously signed high total cannot be rolled back through normal submissions.
 
-The intake API authenticates readings before storage. PostgreSQL uses exact decimal integers to preserve the entire uint64 range. The scheduler checks keys again, selects one maximum per meter and applies the proving and transaction budgets. A cold node needs only the current Rollup and a rebroadcast reading. The worker runs the SP1 guest locally before requesting a network proof.
+The intake API authenticates readings before storage and discards any that cannot advance the current whole-Wh account. PostgreSQL keeps the original signed mWh values as exact integers. At each run the scheduler checks finalized accounts and keys, selects one valid maximum per meter and applies the proving and transaction budgets. A cold node needs the Rollup, an Ethereum RPC and rebroadcast readings. The worker executes the guest locally before requesting a network proof.
 
-### Overlapping submissions
+### Overlapping submissions and key changes
 
-Anyone can call `submitReading(id,message,r,s)` directly or operate an independent prover. Suppose a batch claims 100 mWh for meter 8 and 400 mWh for meter 9. While SP1 works, a direct submission raises meter 8 to 110 mWh. The proof still advances meter 9 to 400 mWh if its stored value is lower. The contract keeps 110 mWh for meter 8.
+Anyone can call `submitReading(id,message,r,s)` or operate an independent prover. Suppose a batch claims 100 Wh for meter 8 and 400 Wh for meter 9. While SP1 works, a direct submission raises meter 8 to 110 Wh. The proof still advances meter 9 to 400 Wh if its stored value is lower. The contract keeps 110 Wh for meter 8.
 
-The host reads existing words to choose useful claims and estimate gas. The guest receives the chain ID (32 bytes), Rollup address (20 bytes), then one record per meter ordered by increasing ID. Each record concatenates the ID (8 bytes), public key (32), signed message (9) and Ed25519 signature (64). Integers are big-endian. The guest rejects duplicates, zero claims, invalid signatures and out-of-range IDs. Its single 32-byte public value binds the chain, deployment, slot numbers, claims and claimed keys. Stored balances never enter the proof.
+The host reads existing words to choose useful claims. It fetches signing-key proofs in groups of up to 64 at one finalized block. The guest verifies the Ethereum header, Rollup account and key storage paths, then checks each signature and converts mWh to whole Wh. The witness contains the chain ID, Rollup address, block height, RLP-encoded witness with shared trie nodes, then ordered meter records. Each record concatenates the ID (8 bytes), public key (32), signed message (9) and Ed25519 signature (64). The proof binds the anchor hash and claims. Previous account balances stay outside the statement.
 
-After a restart, the worker can reuse a partially covered request or proof. It stops submitting once all claims are covered at finality. A key change for **any claimed meter** invalidates the statement while the key differs, including a meter whose total is already covered. The worker retires an unsigned attempt if its key differs at both finality and the current head. Signed transactions always go through transaction recovery. An ambiguous payment still requires review.
+The Rollup resolves the anchor hash using `BLOCKHASH` or the [EIP-2935](https://eips.ethereum.org/EIPS/eip-2935) history contract. Rotating or revoking a key marks that word with the block height. If the checkpoint is newer than the proof anchor, all four lanes in that word are skipped. Other words remain useful. First registration does not invalidate proofs. After a successful receipt the scheduler reconciles against finalized accounts on the next pass, leaving skipped readings eligible for revalidation.
+
+The worker resumes partially covered proofs. An expired or replaced anchor, or complete coverage or skipping at finality, retires an unsubmitted attempt. Signed transactions still go through recovery. An ambiguous payment requires review.
 
 ### Batch capacity
 
-With the default current gas model and 15 million gas budgets, initial admission allows up to 647 existing words or 322 fresh words. Each word can carry one to four claims. The worker estimates the actual calldata on the target chain, reserves verifier gas and keeps 20% headroom. It checks the real transaction again after proving. The SP1 cycle, PGU, memory and price limits apply independently. Large batches can require a smaller set of claims even when the Ethereum transaction fits.
+The default `glamsterdam-model` separates the 16,777,216 regular gas cap from the 128M total budget. A changed word reserves 14,000 regular gas. Each fresh word adds 97,920 state gas, with an extra slot reserved for possible array initialization. The planner reserves 1.5M regular gas for fixed costs and adds 20% headroom to both dimensions. This admits **891 words**, up to **3,564 signed accounts**, before live checks. Use `GAS_SCHEDULE=current` for pre-repricing networks.
 
-To measure a dense batch without a wallet or a proof purchase, run the following on a machine with sufficient shared memory. The higher cycle limit applies only to this command. Use `647 1` for one claim per slot.
+The host caps the total by the block limit and probes the RPC gas ceiling with a read-only override. It then estimates the actual calldata, reducing the batch if necessary. A 50M RPC ceiling permits about 355 fresh words in the [Sepolia measurements](https://github.com/M3tering/Rollup/tree/denoncer/benchmarks). Reused words cost much less. The worker checks the real transaction again after proving. SP1 cycles, PGU, memory, ETH and proving credit can further reduce throughput. These are admission limits. Real key tries may have deeper paths than synthetic benchmarks.
+
+To measure a synthetic batch without a wallet or a proof purchase, specify the number of words and lanes per word. Increase the sample gradually.
 
 ```sh
-node ops/account-fixture.cjs 647 4 > /tmp/denoncer-accounts.json
-SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-accounts.json MAX_PROVER_CYCLES=500000000 \
-  cargo run --locked -p m3tering-prover --features proving -- execute-fixture
+node ops/account-fixture.cjs 8 4 | cargo run -q --locked -p m3tering-protocol --example anchor-fixture > /tmp/denoncer-accounts.json
+SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-accounts.json MAX_PROVER_CYCLES=500000000 cargo run --locked -p m3tering-prover --features proving -- execute-fixture
 ```
 
 ## Start contributing
 
-The accounting tests exercise signatures, reordering, duplicates and exact mWh totals locally. You can run them without a wallet, a database, or SP1 credits. With the Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), run these commands from a new checkout:
+The accounting tests exercise signatures, reordering, duplicates and mWh to Wh conversion locally. You can run them without a wallet, a database, or SP1 credits. With the Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), run these commands from a new checkout:
 
 ```sh
 git clone --branch denoncer https://github.com/M3tering/Prover.git
@@ -63,7 +66,7 @@ From the repository root, use Docker with Compose. Setup asks for a Sepolia RPC 
 docker compose exec -T api node -e 'fetch("http://127.0.0.1:3000/health").then(r => r.json()).then(console.log)'
 ```
 
-Setup saves credentials in a private `.env`. Paid operation needs ETH on the configured chain for commits and PROVE credits on SP1 for proof requests. The worker checks for eligible readings every 12 hours by default, measured from the end of each run. After a restart it honors the configured interval from the last completed batch. Unresolved paid attempts resume immediately. Set the interval and spending limits in `.env` and apply changes with `./node start`. The [configuration example](.env.example) lists the available settings. The Ethereum RPC must support block-hash-pinned calls and gas estimation with state overrides.
+Setup saves credentials in a private `.env`. Paid operation needs ETH on the configured chain for commits and PROVE credits on SP1 for proof requests. The worker checks for eligible readings every 12 hours by default, measured from the end of each run. After a restart it honors the configured interval from the last completed batch. Unresolved paid attempts resume immediately. Set the interval and spending limits in `.env` and apply changes with `./node start`. The [configuration example](.env.example) lists the available settings. The Ethereum RPC must support finalized `eth_getProof`, hash-pinned calls and state overrides for `eth_call` and `eth_estimateGas`.
 
 ### Configure action intake
 
@@ -79,10 +82,10 @@ For a gossip-only prover, leave `HTTP_PORT` blank. The API omits `POST /batch-pa
 
 ### Send a reading
 
-The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first submission. Send a JSON object with a numeric `m3ter_id` and a hex string named `message`. This adapter concatenates the nine signed bytes and 64 signature bytes, ignoring any suffix. For a cumulative 600 mWh, sign the raw bytes represented by `000000000000000258`.
+The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first submission. Send a JSON object with a numeric `m3ter_id` and a hex string named `message`. This adapter concatenates the nine signed bytes and 64 signature bytes, ignoring any suffix. For a cumulative 1,250 mWh, sign the raw bytes represented by `0000000000000004e2`.
 
 ```json
-{"m3ter_id": 7, "message": "000000000000000258<replace with 128 hex characters of signature>"}
+{"m3ter_id": 7, "message": "0000000000000004e2<replace with 128 hex characters of signature>"}
 ```
 
 With `HTTP_PORT=19000`, save the signed object as `reading.json` and post it to the local node:
@@ -119,17 +122,17 @@ You can run just the second command. To export a proof and constructor inputs wi
 
 **Cutover.** Normal batches can continue on the parent while genesis is being proved. Before deployment, the command waits for active node work and checks for unresolved paid parent batches. It checks gas and balances, journals one signed Ethereum transaction in PostgreSQL, and pauses parent submissions. Once the canonical creation receipt is finalized and its fork event matches, a single database transaction switches the active address and reclassifies queued readings against the imported totals. The worker and ingestion API resolve that address automatically, including after restarts. A reverted deployment keeps the parent active. If the CLI disconnects after journaling, the worker resumes the same signed transaction. Back up the database and proofs volume together.
 
-Owners must register their keys on the child before that meter’s readings can advance. Retained readings newer than the snapshot are rechecked against those keys. If a carried reading conflicts with a new reading at the same total, the valid signature under the child’s key wins. A displaced parent reading is archived. Readings already counted at genesis stay consumed. Existing proof archives stay associated with the parent. The node’s switch is local; other nodes and applications choose their own canonical address. The constructor imports all nonzero words in one creation transaction and needs the parent block within Ethereum’s block-hash history when the transaction lands.
+Owners must register their keys on the child before that meter’s readings can advance. Retained readings newer than the snapshot are rechecked against those keys. If a carried reading conflicts with a new reading at the same total, the valid signature under the child’s key wins. A displaced parent reading is archived. Readings already counted at genesis stay consumed. Existing proof archives stay associated with the parent. The node’s switch is local; other nodes and applications choose their own canonical address. The constructor authenticates all nonzero parent words, clears the key checkpoints and imports only the four Wh accounts per word in one creation transaction and needs the parent block within Ethereum’s block-hash history when the transaction lands.
 
 The release manifest in `release/fork-rollup.json` pins the Rollup source revision and genesis verification key. Contributors can rebuild the guest using `./genesis/build-guest` with SP1 v6.3.1 and compare it with `release/genesis.elf`.
 
 ## Read the on-chain state
 
-The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 64-bit lane at offset `64 * (id % 4)` from the least significant bit. The entire lane stores mWh. The contract also exposes `account(id)`.
+The Rollup packs four meters into each 32-byte storage word. For a meter ID, read `words(id / 4)` using integer division. If the slot is beyond `wordCount()`, the meter has zero state. In an allocated word, select the 56-bit lane at offset `56 * (id % 4)` from the least significant bit. The high 32 bits hold the key checkpoint. The contract exposes `account(id)` in Wh. Check `ACCOUNT_BITS() == 56` and `FORMAT() == 0` before using this layout.
 
-Batch calldata contains sorted 36-byte records, each a four-byte slot and a 32-byte claim word. Both are big-endian. Zero lanes are omitted claims. The statement hashes `chainId[32] || rollup[20] || (slot[4] || claims[32] || keysHash[32]) ...` with Keccak-256. Each keysHash covers four concatenated keys in increasing meter ID order with 32 zero bytes for each omitted lane. See the [encoding fixture](fixtures/encoding.json).
+`commitState(uint64 anchor, bytes updates, bytes proof)` takes sorted 32-byte records. Each record is a four-byte slot and 28 bytes of claims in big-endian order, with meter lane zero on the right. Zero lanes are omitted claims. The statement hashes `chainId[32] || rollup[20] || anchorHash[32] || updates` with Keccak-256. See the [encoding fixture](fixtures/encoding.json).
 
-Indexers should use `StateCommitted(bytes updates)`. This event contains the full resulting words in the same record format, including preserved accounts. A fully covered batch succeeds silently. A direct submission must strictly advance its account.
+Indexers should use `StateCommitted(bytes updates)`. This event contains **36-byte** records with the slot and full resulting word, including preserved accounts and the checkpoint. A fully covered or skipped batch succeeds silently. Key changes emit `KeyChanged` separately. A direct submission must strictly advance its account.
 
 ## Optional Waku ingestion
 

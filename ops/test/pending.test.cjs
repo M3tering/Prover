@@ -8,9 +8,10 @@ function fixture() {
     one: async () => ({chain_id:'11155111',rollup:'0x1234'}),
     any: async (sql,args) => {
       if (!args) return [{m3ter_id:'32'},{m3ter_id:'33'}]
+      assert.equal(args[1], "10999")
       assert.match(sql,/energy>\$2/)
       assert.doesNotMatch(sql,/WHERE NOT is_verified/)
-      return args[0] === 32 ? [] : [{energy:'18446744073709551615',is_verified:true},{energy:'14',is_verified:false}]
+      return args[0] === 32 ? [] : [{energy:'18446744073709551615',is_verified:true},{energy:'14000',is_verified:false}]
     }
   }
   const chain = {snapshot:async()=>({block:{number:'0x20',hash:'0xabc'},meter:async()=>({account:10n})})}

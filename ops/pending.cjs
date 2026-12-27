@@ -16,9 +16,9 @@ async function inspect(db, chain, expected) {
     const state = await snapshot.meter(id)
     // Include stored records regardless of the bookkeeping flag. A commit and DB
     // reconciliation can overlap this check; chain state determines inclusion.
-    const rows = await db.any('SELECT energy,is_verified FROM m3ter_payloads WHERE m3ter_id=$1 AND energy>$2 ORDER BY energy DESC', [id, state.account.toString()])
+    const rows = await db.any('SELECT energy,is_verified FROM m3ter_payloads WHERE m3ter_id=$1 AND energy>$2 ORDER BY energy DESC', [id, (state.account * 1000n + 999n).toString()])
     if (rows.length) meters.push({
-      meter: id, onchainMWh: state.account.toString(), highestStoredMWh: rows[0].energy, pending: rows.length,
+      meter: id, onchainWh: state.account.toString(), highestStoredMWh: rows[0].energy, pending: rows.length,
       markedVerifiedButUncommitted: rows.filter(r => r.is_verified).length
     })
   }
@@ -32,10 +32,10 @@ async function inspect(db, chain, expected) {
 function format(report) {
   const lines = [
     `Block ${report.blockNumber} | Rollup ${report.rollup} | ${report.totalPending} pending readings`,
-    'Meter | On-chain mWh | Pending | Highest stored mWh'
+    'Meter | On-chain Wh | Pending | Highest stored mWh'
   ]
   for (const m of report.meters) {
-    lines.push(`${m.meter} | ${m.onchainMWh} | ${m.pending} | ${m.highestStoredMWh}`)
+    lines.push(`${m.meter} | ${m.onchainWh} | ${m.pending} | ${m.highestStoredMWh}`)
     if (m.markedVerifiedButUncommitted) lines.push(`WARNING: meter ${m.meter} has verified rows above chain state`)
   }
   return lines.join('\n')

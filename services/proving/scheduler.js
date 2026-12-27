@@ -1,6 +1,7 @@
 'use strict'
 const fs = require('node:fs')
 const path = require('node:path')
+const { keccak256, toQuantity } = require('ethers')
 const { spawn } = require('node:child_process')
 const { requestDetails, failurePolicy } = require('./sp1-recovery')
 const { authenticate, decode } = require('../validation')
@@ -21,7 +22,7 @@ async function prepare(db, chain, limit = 10000) {
     let selected = 0
     for (const { id, key, account } of states) {
       await tx.none(`UPDATE m3ter_payloads SET is_verified=true,queue_status='consumed',reason=NULL,checked_at=now()
-        WHERE m3ter_id=$1 AND NOT is_verified AND energy <= $2`, [id, account.toString()])
+        WHERE m3ter_id=$1 AND NOT is_verified AND energy < $2`, [id, ((account + 1n) * 1000n).toString()])
       if (selected === limit) continue
       const rows = await tx.any(`SELECT id,energy,message,signature FROM m3ter_payloads
         WHERE m3ter_id=$1 AND NOT is_verified ORDER BY energy DESC FOR UPDATE`, [id])
@@ -70,28 +71,26 @@ async function superseded(chain, input, transition) {
   }
   const finalized = await chain.snapshot('finalized')
   const block = finalized.block.hash
-  let useful = false, latest
+  const anchor = input.anchor.number
+  if (!Number.isSafeInteger(anchor) || anchor < 0) throw Error('invalid saved anchor')
+  if (Number(finalized.block.number) < anchor) throw Error('waiting for finalized anchor')
+  if (Number(finalized.block.number) - anchor >= 8191) return { block, reason: 'anchor expired' }
+  const header = await chain.rpc('eth_getBlockByNumber', [toQuantity(anchor), false])
+  if (header.hash !== keccak256(input.anchor.header)) return { block, reason: 'anchor replaced' }
+  let useful = false, skipped = false
   if (!transition.updates.length) throw Error('empty recovery batch')
   for (const { slot, claims } of transition.updates) {
     const word = BigInt(claims)
-    if (word <= 0n || word >> 256n) throw Error('invalid recovery claims')
+    if (word <= 0n || word >> 224n) throw Error('invalid recovery claims')
     for (let lane = 0; lane < 4; lane++) {
-      const claim = BigInt.asUintN(64, word >> BigInt(lane * 64))
+      const claim = BigInt.asUintN(56, word >> BigInt(lane * 56))
       if (!claim) continue
-      const id = Number(slot) * 4 + lane
-      const meter = await finalized.meter(id)
+      const meter = await finalized.meter(Number(slot) * 4 + lane)
+      if (meter.checkpoint > anchor) { skipped = true; break }
       if (claim > meter.account) useful = true
-      // Even a covered claim contributes its key to the proof statement.
-      const key = input.keys[slot][lane].toLowerCase()
-      if (meter.key.toLowerCase() !== key) {
-        latest ??= await chain.snapshot()
-        if ((await latest.meter(id)).key.toLowerCase() !== key) {
-          return { block, id, reason: 'claimed key changed at finality and head' }
-        }
-      }
     }
   }
-  if (!useful) return { block, reason: 'all claims covered at finality' }
+  if (!useful) return { block, reason: skipped ? 'all claims covered or checkpointed at finality' : 'all claims covered at finality' }
 }
 
 function startWorker(db, chain, state, lookupRequest = requestDetails, guard = job => job(), root = process.env.BATCH_DIR || '/data/batches') {

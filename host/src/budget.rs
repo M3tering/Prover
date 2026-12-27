@@ -28,7 +28,8 @@ impl Budget {
             .and_then(|x| x.checked_add((count - fresh) * per_existing + fresh * per_fresh))
             .ok_or_else(|| anyhow::anyhow!("budget overflow"))?;
         let total = execution
-            .checked_add(fresh * state)
+            // Reserve the possible first write of the dynamic array length.
+            .checked_add((fresh + u64::from(fresh > 0)) * state)
             .ok_or_else(|| anyhow::anyhow!("budget overflow"))?;
         Ok((execution, total))
     }
@@ -84,7 +85,7 @@ mod tests {
         };
         assert_eq!(
             b.estimate(&[U256::ZERO, U256::from(1)]).unwrap(),
-            (24_400, 122_320)
+            (24_400, 220_240)
         );
     }
     #[test]
@@ -105,10 +106,10 @@ mod tests {
         for post in [false, true] {
             for fresh in [false, true] {
                 let b = Budget {
-                    execution_limit: 15_000_000,
-                    total_limit: 15_000_000,
+                    execution_limit: 16_777_216,
+                    total_limit: if post { 128_000_000 } else { 16_777_216 },
                     fixed_execution: 1_500_000,
-                    per_word_overhead: 12_000,
+                    per_word_overhead: 1_800,
                     post_repricing: post,
                 };
                 let count = b.max_homogeneous(fresh, 4096);
@@ -118,10 +119,10 @@ mod tests {
                 assert_eq!(
                     count,
                     match (post, fresh) {
-                        (false, false) => 647,
-                        (false, true) => 322,
-                        (true, false) => 454,
-                        (true, true) => 90,
+                        (false, false) => 1835,
+                        (false, true) => 522,
+                        (true, false) => 891,
+                        (true, true) => 891,
                     }
                 );
             }

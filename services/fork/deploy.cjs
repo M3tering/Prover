@@ -21,7 +21,8 @@ function decodeAccounts(records) {
   for (let i = 0; i < data.length; i += 36) {
     const slot = data.readUInt32BE(i)
     for (let lane = 0; lane < 4; lane++) {
-      const total = data.readBigUInt64BE(i + 4 + 8 * (3 - lane))
+      // First four bytes of the word are the parent key checkpoint.
+      const total = BigInt.asUintN(56, data.readBigUInt64BE(i + 7 + 7 * (3 - lane)))
       if (total) meters[4 * slot + lane] = total.toString()
     }
   }
@@ -35,8 +36,8 @@ async function fresh(provider, snap) {
 }
 async function budget(provider, head, address, gas, env) {
   const gasLimit = (gas * 110n + 99n) / 100n
-  const cap = BigInt(env.TOTAL_GAS_BUDGET || 15000000)
-  if (gasLimit > cap || gasLimit > head.gasLimit || gasLimit > BigInt(env.EXECUTION_GAS_BUDGET || 15000000))
+  const cap = BigInt(env.TOTAL_GAS_BUDGET || 128000000)
+  if (gasLimit > cap || gasLimit > head.gasLimit || (env.GAS_SCHEDULE === 'current' && gasLimit > BigInt(env.EXECUTION_GAS_BUDGET || 16777216)))
     throw Error('Fork exceeds deployment gas budget')
   const maxFeePerGas = BigInt(env.MAX_FEE_PER_GAS_WEI),
     maxPriorityFeePerGas = BigInt(env.MAX_PRIORITY_FEE_PER_GAS_WEI)
@@ -176,11 +177,11 @@ async function advance(db, provider, manifest) {
       // Retain every signed message. Readings beyond the fork point must be
       // validated again against keys their owners register on the child.
       await t.none(
-        `UPDATE m3ter_payloads p SET is_verified = (energy <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0)),
-        queue_status = CASE WHEN energy <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN 'consumed' ELSE 'pending' END,
+        `UPDATE m3ter_payloads p SET is_verified = (trunc(energy / 1000) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0)),
+        queue_status = CASE WHEN trunc(energy / 1000) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN 'consumed' ELSE 'pending' END,
         reason=NULL, checked_at=NULL, inherited_from=CASE
-          WHEN energy > COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN COALESCE(inherited_from,$2) END
-        WHERE NOT (is_verified AND energy <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0))`,
+          WHEN trunc(energy / 1000) > COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN COALESCE(inherited_from,$2) END
+        WHERE NOT (is_verified AND trunc(energy / 1000) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0))`,
         [JSON.stringify(meters), f.parent]
       )
       await t.one('UPDATE node_identity SET rollup=$1 WHERE singleton AND rollup=$2 RETURNING rollup', [

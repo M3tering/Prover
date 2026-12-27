@@ -26,7 +26,7 @@ test('invalid entries are discarded without DB writes; RPC failures remain retry
   let writes = 0
   const db = { any: async () => [], tx: async () => { writes++ } }
   const chain = { snapshot: async () => ({meter: async () => ({key,account:0n})}) }
-  const bad = signed(23,1); bad.message = bad.message.slice(0,18) + '00'.repeat(64)
+  const bad = signed(23,1000); bad.message = bad.message.slice(0,18) + '00'.repeat(64)
   assert.deepEqual(await ingest(db,chain,[bad,{message:'bad'},null,signed(1,0)],'https'),{accepted:0,duplicates:0,discarded:4})
   assert.deepEqual(await ingest(db,{snapshot:async()=>({meter:async()=>({key,account:1n})})},[signed(22,1)],'https'),{accepted:0,duplicates:0,discarded:1})
   assert.deepEqual(await ingest(db,chain,[],'https'),{accepted:0,duplicates:0,discarded:0})
@@ -35,7 +35,7 @@ test('invalid entries are discarded without DB writes; RPC failures remain retry
   assert.equal(writes,0)
 })
 test('only the highest valid total uses budget even after key rotation', async () => {
-  const rows = [signed(1,900),signed(1,500),signed(1,1),signed(2,700)].map((a,i)=>({...decode(a),id:i+1}))
+  const rows = [signed(1,9000),signed(1,5000),signed(1,1000),signed(2,7000)].map((a,i)=>({...decode(a),id:i+1}))
   rows[0].signature = '00'.repeat(64)
   const ready = [], waiting = []
   const tx = {
@@ -86,4 +86,19 @@ fs.writeFileSync(path.join(out,Number(process.env.MAX_ACTIONS)>1?'reduce-batch.j
     const values=fs.readdirSync(path.join(root,'batches')).map(d=>Number(fs.readFileSync(path.join(root,'batches',d,'actions'),'utf8'))).sort((a,b)=>b-a)
     assert.deepEqual(values,[10000,2,1])
   } finally {await worker.stop();for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);fs.rmSync(root,{recursive:true})}
+})
+
+test('chain reads separate four Wh accounts from the checkpoint and reject old layouts', async () => {
+  const { Chain } = require('../validation')
+  const chain = new Chain('', '0x1234', 1)
+  chain.rpc = async method => method === 'eth_chainId' ? '0x1' : {hash:'0xabc'}
+  const values = {FORMAT:0n,ACCOUNT_BITS:56n,wordCount:1n,words:(100n<<224n)|(199n<<168n)|1n,publicKey:key}
+  chain.view = async name=>values[name]
+  const snap = await chain.snapshot()
+  assert.deepEqual(await snap.meter(3),{account:199n,checkpoint:100,key})
+  assert.equal((await snap.meter(0)).account,1n)
+  assert.equal((await snap.meter(4)).checkpoint,0)
+  assert.equal((await ingest({any:async()=>[]},chain,signed(0,1999),'https')).discarded,1)
+  values.ACCOUNT_BITS=64n
+  await assert.rejects(chain.snapshot(), /incompatible/)
 })

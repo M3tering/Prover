@@ -117,6 +117,9 @@ async function main() {
       await runHost('check')
       return
     }
+    const parent = new Contract(snap.parent, ['function ACCOUNT_BITS() view returns (uint8)', 'function FORMAT() view returns (uint8)'], rpc)
+    if (await parent.ACCOUNT_BITS() !== 56n || await parent.FORMAT() !== 0n)
+      throw Error('Incompatible parent Rollup layout')
     if ((await rpc.getBlock('finalized')).number < snap.blockNumber) {
       console.log('Waiting for snapshot block ' + snap.blockNumber + ' to finalize before requesting a proof')
       while ((await rpc.getBlock('finalized')).number < snap.blockNumber) {

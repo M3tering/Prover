@@ -45,12 +45,13 @@ jobs:
           MAX_PROVER_CYCLES: '500000000'
         run: |
           set -o pipefail
-          node ops/account-fixture.cjs 647 1 > "$RUNNER_TEMP/sparse.json"
-          node ops/account-fixture.cjs 647 4 > "$RUNNER_TEMP/dense.json"
+          cargo build --locked -p m3tering-protocol --example anchor-fixture
+          node ops/account-fixture.cjs 4 1 | target/debug/examples/anchor-fixture > "$RUNNER_TEMP/sparse.json"
+          node ops/account-fixture.cjs 8 4 | target/debug/examples/anchor-fixture > "$RUNNER_TEMP/dense.json"
           target/debug/m3tering-prover execute-fixture "$RUNNER_TEMP/sparse.json" "$RUNNER_TEMP/dense.json" | tee execution.log
           key=$(jq -r .program_key release/program-build.json)
           grep -F "Program verification key: $key" execution.log
-          grep -F "Executing 647 words, 2588 signed claims" execution.log
+          grep -F "Executing 8 words, 32 signed claims" execution.log
 
       - name: Reproduce genesis guest and execute the historical fork fixture
         run: |

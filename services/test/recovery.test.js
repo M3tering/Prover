@@ -8,8 +8,8 @@ const { createHash } = require('node:crypto')
 const { superseded, startWorker, unresolved, firstCheckAt } = require('../proving/scheduler')
 const { failurePolicy } = require('../proving/sp1-recovery')
 
-const domain = {rollup:'0x1234',chain_id:'0x1'}
-const network = {rollup:domain.rollup,chainId:1}
+const domain = {anchor:{number:42,header:'0x1234'},rollup:'0x1234',chain_id:'0x1'}
+const network = {rpc:async()=>({hash:require('ethers').keccak256('0x1234')}),rollup:domain.rollup,chainId:1}
 const publicValues = '0x' + 'ab'.repeat(32)
 const failed = { fulfillmentStatus: 4, executionStatus: 2, error: 6,
   publicValuesHash: createHash('sha256').update(Buffer.from(publicValues.slice(2),'hex')).digest() }
@@ -49,7 +49,7 @@ process.exit(1)
   t.after(()=>{for(const [k,v] of Object.entries(before)) { if(v===undefined)delete process.env[k];else process.env[k]=v }
     fs.rmSync(temp,{recursive:true,force:true})})
   const db = {any:async()=>[], one:async()=>({count:1})}
-  const chain = {...network,snapshot:async()=>({block:{hash:'0xabc'},meter:async()=>({account:0n,key:'0xa'})})}
+  const chain = {...network,snapshot:async()=>({block:{hash:'0xabc',number:45},meter:async()=>({account:0n,key:'0xa'})})}
   async function boot(lookup,expected) {
     const state = {}
     const worker = startWorker(db,chain,state,lookup)
@@ -102,7 +102,7 @@ test('finalized coverage of every claim retires an unsubmitted proof', async t =
   save('transition.json',{updates:[{slot:0,claims:'0x1'}]})
   const before = process.env.PROVING_ENABLED, oldDir = process.env.BATCH_DIR; process.env.BATCH_DIR=root
   process.env.PROVING_ENABLED='true'
-  const chain={...network,snapshot:async()=>({block:{hash:'0xabc'},meter:async()=>({key:'0xa',account:2n})})}
+  const chain={...network,snapshot:async()=>({block:{hash:'0xabc',number:45},meter:async()=>({key:'0xa',account:2n})})}
   const worker=startWorker({},chain,{},undefined,undefined,root)
   t.after(async()=>{
     await worker.stop()
@@ -116,21 +116,20 @@ test('finalized coverage of every claim retires an unsubmitted proof', async t =
   assert.equal(JSON.parse(fs.readFileSync(path.join(batch,'superseded.json'))).reason,'all claims covered at finality')
 })
 
-test('partial coverage reuses the proof and still binds the key of a covered lane', async () => {
-  const input = {...domain,keys:{8:['0xa',null,null,'0xb']}}
-  const transition = {updates:[{slot:8,claims:String((7n << 192n) | 3n)}]}
-  let finalizedKey = '0xa', latestKey = '0xa'
-  const chain = {...network,snapshot:async tag=>({block:{hash:'0xabc'},meter:async id=>{
-    if (id===32) return {account:9n,key:tag==='finalized'?finalizedKey:latestKey}
-    assert.equal(id,35)
-    return {account:6n,key:'0xb'}
-  }})}
-  assert.equal(await superseded(chain,input,transition),undefined)
-  finalizedKey = '0xc'
-  assert.equal(await superseded(chain,input,transition),undefined)
-  latestKey = '0xc'
-  assert.equal((await superseded(chain,input,transition)).id,32)
-  await assert.rejects(superseded({...chain,chainId:2},input,transition),/domain/)
+test('a rotation skips the whole word while other useful claims remain recoverable', async () => {
+  const transition = {updates:[{slot:8,claims:String((7n << 168n) | 3n)}]}
+  let checkpoint = 42, number = 43
+  const chain = {...network,snapshot:async()=>({block:{hash:'0xabc',number},meter:async id=>
+    ({account:id===32?9n:6n,checkpoint:id<36?checkpoint:0})})}
+  assert.equal(await superseded(chain,domain,transition),undefined)
+  checkpoint = 43
+  assert.match((await superseded(chain,domain,transition)).reason,/checkpointed/)
+  transition.updates.push({slot:9,claims:'9'})
+  assert.equal(await superseded(chain,domain,transition),undefined)
+  await assert.rejects(superseded({...chain,chainId:2},domain,transition),/domain/)
+  assert.match((await superseded({...chain,rpc:async()=>({hash:'other'})},domain,transition)).reason,/replaced/)
+  number=42+8191
+  assert.match((await superseded(chain,domain,transition)).reason,/expired/)
 })
 
 test('partial coverage and signed transactions resume the original attempt', async t => {
@@ -143,7 +142,7 @@ test('partial coverage and signed transactions resume the original attempt', asy
   save('paid-attempt.json',{})
   save('proof.bin',{})
   save('input.json',{...domain,keys:{0:['0xa','0xb']}})
-  save('transition.json',{updates:[{slot:0,claims:'0x10000000000000002'}]})
+  save('transition.json',{updates:[{slot:0,claims:'0x100000000000002'}]})
   const config = {BATCH_DIR:root,PROVING_ENABLED:'true',PROVER_BINARY:binary}
   const before = Object.fromEntries(Object.keys(config).map(k=>[k,process.env[k]]))
   Object.assign(process.env,config)
@@ -155,7 +154,7 @@ test('partial coverage and signed transactions resume the original attempt', asy
     if (signed) save('transaction.json',{})
     const chain = {...network, snapshot:async()=>{
       assert.equal(signed,false)
-      return {block:{hash:'0xabc'},meter:async id=>({key:id?'0xb':'0xa',account:id?0n:5n})}
+      return {block:{hash:'0xabc',number:45},meter:async id=>({key:id?'0xb':'0xa',account:id?0n:5n})}
     }}
     const state = {}
     const worker = startWorker({},chain,state)

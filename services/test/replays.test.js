@@ -51,18 +51,18 @@ test('commit failure cannot poison the cache and invalid copies never claim an a
   const chain = { snapshot: async () => { snapshots++; return { meter: async () => ({ key, account: 0n }) } } }
   const cache = new ReplayCache(1)
   const send = items => ingest(db, chain, items, 'https', 1000, cache)
-  const good = signed(4)
+  const good = signed(4000)
   const bad = { ...good, message: good.message.slice(0, 18) + '00'.repeat(64) }
   await assert.rejects(send(good), /commit failed/)
   fail = false
   assert.deepEqual(await send([bad, good, good, bad]), { accepted: 1, duplicates: 1, discarded: 2 })
   assert.equal((await send(Array(1000).fill(good))).duplicates, 1000)
   assert.deepEqual([reads, snapshots, inserts], [2, 2, 2])
-  await send(signed(5))
+  await send(signed(5000))
   assert.equal(cache.entries.size, 1)
   db.any = async () => { throw Error('db offline') }
   await assert.rejects(send(good), /db offline/)
-  await assert.rejects(ingest(db, chain, signed(5), 'waku', 1, new ReplayCache()), /db offline/)
+  await assert.rejects(ingest(db, chain, signed(5000), 'waku', 1, new ReplayCache()), /db offline/)
 })
 
 test('expired cache entries fall back to storage', async () => {
