@@ -22,15 +22,21 @@ The worker resumes partially covered proofs. An expired or replaced anchor, or c
 
 ### Batch capacity
 
-The default `glamsterdam-model` separates the 16,777,216 regular gas cap from the 128M total budget. A changed word reserves 14,000 regular gas. Each fresh word adds 97,920 state gas, with an extra slot reserved for possible array initialization. The planner reserves 1.5M regular gas for fixed costs and adds 20% headroom to both dimensions. This admits **891 words**, up to **3,564 signed accounts**, before live checks. Use `GAS_SCHEDULE=current` for pre-repricing networks.
+A dense commitment targets **1,200 words with 4,800 signatures**. That is one signature for each of four distinct meters per word. One active meter per word gives 1,200 signatures at the same word limit. The HTTP batch size applies to one upload. The scheduler can combine readings from many uploads.
 
-The host caps the total by the block limit and probes the RPC gas ceiling with a read-only override. It then estimates the actual calldata, reducing the batch if necessary. A 50M RPC ceiling permits about 355 fresh words in the [Sepolia measurements](https://github.com/M3tering/Rollup/tree/denoncer/benchmarks). Reused words cost much less. The worker checks the real transaction again after proving. SP1 cycles, PGU, memory, ETH and proving credit can further reduce throughput. These are admission limits. Real key tries may have deeper paths than synthetic benchmarks.
+The default `glamsterdam-model` reserves 325,000 regular gas plus 13,700 per word. At 1,200 words that is 16,765,000 of the 16,777,216 regular gas cap. A new storage slot adds 97,920 state gas. With all words fresh and one possible array initialization, the model budgets 134,366,920 total gas, or 161,240,304 with 20% headroom. The default total ceiling is 170M. Use `GAS_SCHEDULE=current` for pre-repricing networks.
 
-To measure a synthetic batch without a wallet or a proof purchase, specify the number of words and lanes per word. Increase the sample gradually.
+The host checks the block limit and probes the RPC gas ceiling. It tests the actual updates in a read-only simulation with a 356-byte placeholder proof and a loop spending about 260,000 gas in place of the verifier. That allowance runs inside the regular gas cap. The planner reduces the batch until the estimate plus remaining allowance and 20% total headroom fit. A 50M RPC ceiling allowed [366 fresh words in the Sepolia test](https://github.com/M3tering/Rollup/tree/0987547d1fc36352b795784d87bd6f95f60ae285/benchmarks). The final transaction is simulated with the real proof. Fee, balance and credit limits still apply.
+
+The guest hashes and decodes each shared storage node once per witness. It still checks the root, every parent reference, the meter's exact path, the stored public key and the Ed25519 signature. Real tries can be deeper than the synthetic fixture. The worker measures each batch locally and budgets 10% above measured cycles and proving gas units (PGU). Both ceilings default to 2 billion. A higher PGU ceiling can allow a more expensive request. Set `MAX_PROOF_COST_WEI` to enforce a per-proof spending cap.
+
+Existing installations retain explicit overrides. Review `MAX_PROVER_CYCLES`, `MAX_PROVER_PGU`, `MAX_ACTIONS`, `MAX_SLOTS` and the gas allowances in [.env.example](.env.example). The guest ELF and Rollup program key must match. Finish outstanding requests before changing the key. For large preflights, Compose allows 6 GiB of shared memory within an 8 GiB worker limit, allocated on demand. Hosts with less RAM can use the disk-backed overlay described in the configuration example. Leave space for the trace files and reduce the batch if necessary.
+
+Run an offline execution without a wallet or proof purchase. Start with `8 4` for a smaller sample. The [guest workflow](.github/workflows/guest.yml) runs both sizes and checks that SP1 agrees with the host.
 
 ```sh
-node ops/account-fixture.cjs 8 4 | cargo run -q --locked -p m3tering-protocol --example anchor-fixture > /tmp/denoncer-accounts.json
-SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-accounts.json MAX_PROVER_CYCLES=500000000 cargo run --locked -p m3tering-prover --features proving -- execute-fixture
+node ops/account-fixture.cjs 1200 4 | cargo run -q --release --locked -p m3tering-protocol --example anchor-fixture > /tmp/denoncer-accounts.json
+SP1_ELF=release/program.elf WITNESS_FILE=/tmp/denoncer-accounts.json cargo run --release --locked -p m3tering-prover --features proving -- execute-fixture
 ```
 
 ## Start contributing

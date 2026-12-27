@@ -103,23 +103,29 @@ fn budget(block_limit: u64) -> Result<budget::Budget> {
         Ok("current") => false,
         _ => bail!("GAS_SCHEDULE must be current or glamsterdam-model"),
     };
-    let execution_limit = env_u64("EXECUTION_GAS_BUDGET", 16_777_216)?
-        .min(16_777_216)
+    let mut b = budget::Budget::defaults(post_repricing);
+    // Compose leaves schedule-dependent settings empty unless overridden.
+    let setting = |name: &str, default| -> Result<u64> {
+        match std::env::var(name) {
+            Ok(value) if !value.is_empty() => {
+                value.parse().with_context(|| format!("invalid {name}"))
+            }
+            _ => Ok(default),
+        }
+    };
+    b.execution_limit = env_u64("EXECUTION_GAS_BUDGET", b.execution_limit)?
+        .min(b.execution_limit)
         .min(block_limit);
-    let total_limit = env_u64("TOTAL_GAS_BUDGET", 128_000_000)?
+    b.total_limit = setting("TOTAL_GAS_BUDGET", b.total_limit)?
         .min(block_limit)
         .min(if post_repricing {
-            u64::MAX
+            u32::MAX as u64
         } else {
-            execution_limit
+            b.execution_limit
         });
-    Ok(budget::Budget {
-        execution_limit,
-        total_limit,
-        fixed_execution: env_u64("FIXED_EXECUTION_ALLOWANCE", 1_500_000)?,
-        per_word_overhead: env_u64("PER_WORD_OVERHEAD_ALLOWANCE", 1_800)?,
-        post_repricing,
-    })
+    b.fixed_execution = setting("FIXED_EXECUTION_ALLOWANCE", b.fixed_execution)?;
+    b.per_word_overhead = setting("PER_WORD_OVERHEAD_ALLOWANCE", b.per_word_overhead)?;
+    Ok(b)
 }
 async fn actions() -> Result<BTreeMap<u64, Vec<SignedAction>>> {
     if let Ok(path) = std::env::var("ACTIONS_FILE") {
@@ -243,8 +249,7 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     let mut t = transition::execute(&input).map_err(|e| anyhow!(e))?;
     ensure!(!t.updates.is_empty(), "no eligible state transitions");
     // Measure slot-writing cost on the actual target fork before buying a proof.
-    // Only the simulation's verifier code is replaced with STOP. The real
-    // transaction always uses the deployed verifier and its genuine proof.
+    // The verifier override is confined to the read-only gas simulation.
     let mut low = 0usize;
     let mut high = t.updates.len();
     // The conservative plan usually fits in full. Only bisect after a failed estimate.
@@ -294,16 +299,26 @@ async fn estimate_update_gas(
         proof: vec![255u8; 356].into(),
     }
     .abi_encode();
-    let overrides = json!({format!("{verifier}"): {"code":"0x00"}});
+    // Spend the verifier allowance inside the EVM so the regular-gas cap
+    // applies even when tx.gas includes a large state-gas budget. PUSH2 10000,
+    // loop: JUMPDEST PUSH1 1 SWAP1 SUB DUP1 PUSH1 3 JUMPI, POP STOP.
+    // 10,000 x 26 gas plus setup on Sepolia vs ~229k for the measured route.
+    let (code, extra) = if b.post_repricing {
+        (
+            "0x6127105b60019003806003575000",
+            b.fixed_execution.saturating_sub(260_000),
+        )
+    } else {
+        ("0x00", b.fixed_execution)
+    };
+    let overrides = json!({format!("{verifier}"): {"code":code}});
     let estimate = rpc.call("eth_estimateGas", json!([
         {"to":rollup,"data":format!("0x{}",hex::encode(data)),"gas":format!("0x{:x}",b.total_limit)}, "latest", overrides
     ])).await?;
     let measured: u64 = quantity(&estimate)?.try_into()?;
     measured
-        .checked_add(b.fixed_execution)
-        .and_then(|v| v.checked_mul(6))
-        .and_then(|v| v.checked_add(4))
-        .map(|v| v / 5)
+        .checked_add(extra)
+        .and_then(budget::padded)
         .context("gas estimate overflow")
 }
 async fn preflight(rpc: &Rpc, input: &Input, t: &Transition) -> Result<()> {
@@ -624,11 +639,7 @@ async fn prove_and_send(
     rpc.call("eth_call", json!([request, "pending"])).await?;
     let actual: u64 =
         quantity(&rpc.call("eth_estimateGas", json!([request])).await?)?.try_into()?;
-    let gas = actual
-        .checked_mul(120)
-        .and_then(|v| v.checked_add(99))
-        .and_then(|v| v.checked_div(100))
-        .ok_or_else(|| anyhow!("gas overflow"))?;
+    let gas = budget::padded(actual).ok_or_else(|| anyhow!("gas overflow"))?;
     ensure!(
         gas <= b.total_limit,
         "final gas with 20% headroom exceeds budget; keep proof, do not send"
