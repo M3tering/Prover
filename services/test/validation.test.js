@@ -88,17 +88,20 @@ fs.writeFileSync(path.join(out,Number(process.env.MAX_ACTIONS)>1?'reduce-batch.j
   } finally {await worker.stop();for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);fs.rmSync(root,{recursive:true})}
 })
 
-test('chain reads separate four Wh accounts from the checkpoint and reject old layouts', async () => {
+test('chain reads separate four raw accounts from the checkpoint and reject old layouts', async () => {
   const { Chain } = require('../validation')
   const chain = new Chain('', '0x1234', 1)
   chain.rpc = async method => method === 'eth_chainId' ? '0x1' : {hash:'0xabc'}
-  const values = {FORMAT:0n,ACCOUNT_BITS:56n,wordCount:1n,words:(100n<<224n)|(199n<<168n)|1n,publicKey:key}
+  const values = {FORMAT:0n,ACCOUNT_BITS:56n,ACCOUNT_UNIT_MWH:256n,wordCount:1n,words:(100n<<224n)|(199n<<168n)|1n,publicKey:key}
   chain.view = async name=>values[name]
   const snap = await chain.snapshot()
   assert.deepEqual(await snap.meter(3),{account:199n,checkpoint:100,key})
   assert.equal((await snap.meter(0)).account,1n)
   assert.equal((await snap.meter(4)).checkpoint,0)
-  assert.equal((await ingest({any:async()=>[]},chain,signed(0,1999),'https')).discarded,1)
+  assert.equal((await ingest({any:async()=>[]},chain,signed(0,511),'https')).discarded,1)
+  values.ACCOUNT_UNIT_MWH=1000n
+  await assert.rejects(chain.snapshot(), /incompatible/)
+  values.ACCOUNT_UNIT_MWH=256n
   values.ACCOUNT_BITS=64n
   await assert.rejects(chain.snapshot(), /incompatible/)
 })

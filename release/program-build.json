@@ -1,9 +1,10 @@
 {
-  "program_key": "0x0048bb2b664f7c99d7e36e7d1371c0f66c42bc4837e66ca5a625da1013f1fc5a",
-  "elf_sha256": "34f020702adb78cc9a85dfcc498860b8185c4a0d7aa629bd4867c472d1fb0a12",
-  "guest_commit": "815abe546f238fd49777d24bbab63be32482e9e1",
-  "rollup_commit": "0987547d1fc36352b795784d87bd6f95f60ae285",
+  "program_key": "0x00804d34d464bb9145c6a5b3eaa07b8df52229d2b7aacc051ff2dd9a797d997f",
+  "elf_sha256": "77bb5c7e271c93dc741bcb1befc34ecead8bbc04e127a708faf0f73274380848",
+  "guest_commit": "fae86f2f98d49b14810ce9c17af57654ebe4358f",
+  "rollup_commit": "b81239eab13fd236265aa4654e89bb8515bfeb59",
   "format": 0,
   "account_bits": 56,
-  "account_unit": "Wh"
+  "account_unit": "256 mWh",
+  "account_unit_mwh": 256
 }

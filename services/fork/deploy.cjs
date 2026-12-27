@@ -177,11 +177,11 @@ async function advance(db, provider, manifest) {
       // Retain every signed message. Readings beyond the fork point must be
       // validated again against keys their owners register on the child.
       await t.none(
-        `UPDATE m3ter_payloads p SET is_verified = (trunc(energy / 1000) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0)),
-        queue_status = CASE WHEN trunc(energy / 1000) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN 'consumed' ELSE 'pending' END,
+        `UPDATE m3ter_payloads p SET is_verified = (div(energy, 256) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0)),
+        queue_status = CASE WHEN div(energy, 256) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN 'consumed' ELSE 'pending' END,
         reason=NULL, checked_at=NULL, inherited_from=CASE
-          WHEN trunc(energy / 1000) > COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN COALESCE(inherited_from,$2) END
-        WHERE NOT (is_verified AND trunc(energy / 1000) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0))`,
+          WHEN div(energy, 256) > COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0) THEN COALESCE(inherited_from,$2) END
+        WHERE NOT (is_verified AND div(energy, 256) <= COALESCE(($1::jsonb ->> m3ter_id::text)::numeric,0))`,
         [JSON.stringify(meters), f.parent]
       )
       await t.one('UPDATE node_identity SET rollup=$1 WHERE singleton AND rollup=$2 RETURNING rollup', [

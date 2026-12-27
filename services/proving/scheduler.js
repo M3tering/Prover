@@ -4,7 +4,7 @@ const path = require('node:path')
 const { keccak256, toQuantity } = require('ethers')
 const { spawn } = require('node:child_process')
 const { requestDetails, failurePolicy } = require('./sp1-recovery')
-const { authenticate, decode } = require('../validation')
+const { ACCOUNT_UNIT_MWH, authenticate, decode } = require('../validation')
 
 // One authenticated maximum per meter. A stale key must not hide a lower valid total.
 async function prepare(db, chain, limit = 10000) {
@@ -22,7 +22,7 @@ async function prepare(db, chain, limit = 10000) {
     let selected = 0
     for (const { id, key, account } of states) {
       await tx.none(`UPDATE m3ter_payloads SET is_verified=true,queue_status='consumed',reason=NULL,checked_at=now()
-        WHERE m3ter_id=$1 AND NOT is_verified AND energy < $2`, [id, ((account + 1n) * 1000n).toString()])
+        WHERE m3ter_id=$1 AND NOT is_verified AND energy < $2`, [id, ((account + 1n) * ACCOUNT_UNIT_MWH).toString()])
       if (selected === limit) continue
       const rows = await tx.any(`SELECT id,energy,message,signature FROM m3ter_payloads
         WHERE m3ter_id=$1 AND NOT is_verified ORDER BY energy DESC FOR UPDATE`, [id])

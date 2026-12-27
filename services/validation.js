@@ -2,7 +2,9 @@
 const { ed25519 } = require('@noble/curves/ed25519')
 const { ReplayCache } = require('./ingestion/replays')
 const { Interface } = require('ethers')
+const ACCOUNT_UNIT_MWH = 256n
 const abi = new Interface([
+  'function ACCOUNT_UNIT_MWH() view returns (uint16)',
   'function ACCOUNT_BITS() view returns (uint8)',
   'function FORMAT() view returns (uint8)',
   'function publicKey(uint64) view returns (bytes32)',
@@ -59,13 +61,15 @@ class Chain {
     if (BigInt(await this.rpc('eth_chainId', [])) !== BigInt(this.chainId)) throw new Error('wrong Ethereum chain')
     const block = await this.rpc('eth_getBlockByNumber', [finality, false])
     const tag = { blockHash: block.hash, requireCanonical: true }
-    if (await this.view('FORMAT', [], tag) !== 0n || await this.view('ACCOUNT_BITS', [], tag) !== 56n) throw new Error('incompatible Rollup format')
+    if (await this.view('FORMAT', [], tag) !== 0n || await this.view('ACCOUNT_BITS', [], tag) !== 56n ||
+        await this.view('ACCOUNT_UNIT_MWH', [], tag) !== ACCOUNT_UNIT_MWH) throw new Error('incompatible Rollup format')
     const count = await this.view('wordCount', [], tag)
     const words = new Map(), keys = new Map()
     return { block, meter: async id => {
       const slot = Math.floor(id / 4)
       if (!words.has(slot)) words.set(slot, BigInt(slot) < count ? await this.view('words', [slot], tag) : 0n)
       if (!keys.has(id)) keys.set(id, await this.view('publicKey', [id], tag))
+      // Internal comparisons against proof claims use raw counts, unlike the public mWh getter.
       const pair = words.get(slot) >> BigInt(56 * (id % 4))
       return { key: keys.get(id), account: BigInt.asUintN(56, pair), checkpoint: Number(words.get(slot) >> 224n) }
     } }
@@ -88,7 +92,7 @@ async function ingest(db, chain, items, source, max = 1000, replays = new Replay
   const snapshot = await chain.snapshot()
   for (const action of fresh) {
     const state = await snapshot.meter(action.m3ter_id)
-    if (action.energy / 1000n <= state.account) { counts.discarded += action.copies; continue }
+    if (action.energy / ACCOUNT_UNIT_MWH <= state.account) { counts.discarded += action.copies; continue }
     try { authenticate(action, state.key) }
     catch (error) { if (!(error instanceof InvalidPayload)) throw error; counts.discarded += action.copies; continue }
     valid.push({ ...action, key: state.key })
@@ -132,4 +136,4 @@ async function ingest(db, chain, items, source, max = 1000, replays = new Replay
   for (const action of committed) replays.remember(action)
   return counts
 }
-module.exports = { decode, authenticate, Chain, InvalidPayload, ingest }
+module.exports = { ACCOUNT_UNIT_MWH, decode, authenticate, Chain, InvalidPayload, ingest }

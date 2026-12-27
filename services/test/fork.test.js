@@ -101,7 +101,7 @@ test(
       await db.task((c) => new MigrationManager(c, path.join(__dirname, '../db/migrations')).runMigrations())
       await db.none("INSERT INTO node_identity VALUES(true,'11155111',$1,$1)", parent)
       await db.none(
-        "INSERT INTO m3ter_payloads(m3ter_id,energy,message,signature,is_verified) VALUES(32,20999,'a','b',false),(32,21000,'c','d',true)"
+        "INSERT INTO m3ter_payloads(m3ter_id,energy,message,signature,is_verified) VALUES(32,5375,'a','b',false),(32,5376,'c','d',true)"
       )
       await withActive(db, async () => assert.equal(await exclusive(db, async () => assert.fail()), false))
       assert.ok(await stage(db, rpc, manifest, 'fork', snap, '0x11'))
@@ -150,7 +150,7 @@ test(
       const { ed25519 } = require('@noble/curves/ed25519')
       const secret = new Uint8Array(32).fill(41)
       const key = Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
-      const message = '000000000000005208'
+      const message = '000000000000001500'
       const signature = Buffer.from(ed25519.sign(message, secret)).toString('hex')
       const input = { m3ter_id: 32, message: message + signature }
       const chain = { snapshot: async () => ({ meter: async () => ({ key, account: 20n }) }) }

@@ -173,7 +173,9 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
     let mut b = budget(quantity(&head["gasLimit"])?.try_into()?)?;
     ensure!(
         rpc.view(rollup, "ACCOUNT_BITS", tag.clone()).await? == U256::from(56)
-            && rpc.view(rollup, "FORMAT", tag.clone()).await?.is_zero(),
+            && rpc.view(rollup, "FORMAT", tag.clone()).await?.is_zero()
+            && rpc.view(rollup, "ACCOUNT_UNIT_MWH", tag.clone()).await?
+                == U256::from(transition::ACCOUNT_UNIT_MWH),
         "incompatible Rollup"
     );
     // A provider can impose a smaller simulation ceiling than the block gas limit.
@@ -211,7 +213,7 @@ async fn plan(rpc: &Rpc, rollup: Address) -> Result<(Input, Transition, budget::
             if let Some(readings) = pending.get(&id) {
                 if readings.iter().any(|a| {
                     m3tering_protocol::accounting::total(&a.message)
-                        .is_ok_and(|value| value / 1000 > transition::unpack(old, lane))
+                        .is_ok_and(|value| transition::units(value) > transition::unpack(old, lane))
                 }) {
                     useful = true;
                 } else {

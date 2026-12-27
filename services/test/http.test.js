@@ -25,7 +25,7 @@ test('HTTP acknowledges and filters individual payloads while retaining transpor
   }}
   const chain={snapshot:async()=>{
     if(unavailable)throw Error('private RPC error')
-    return {meter:async()=>({key,account:1n})}
+    return {meter:async()=>({key,account:3n})}
   }}
   const app=createApp((body,source)=>{
     if(busy){const e=Error('ingestion busy; retry');e.status=429;throw e}

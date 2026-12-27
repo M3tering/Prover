@@ -8,7 +8,7 @@ function fixture() {
     one: async () => ({chain_id:'11155111',rollup:'0x1234'}),
     any: async (sql,args) => {
       if (!args) return [{m3ter_id:'32'},{m3ter_id:'33'}]
-      assert.equal(args[1], "10999")
+      assert.equal(args[1], "2815")
       assert.match(sql,/energy>\$2/)
       assert.doesNotMatch(sql,/WHERE NOT is_verified/)
       return args[0] === 32 ? [] : [{energy:'18446744073709551615',is_verified:true},{energy:'14000',is_verified:false}]
@@ -25,7 +25,7 @@ test('reports chain-relative pending data, and reconciliation inconsistencies', 
   assert.equal(r.totalPending,2)
   assert.equal(r.meters.length,1)
   assert.equal(r.meters[0].markedVerifiedButUncommitted,1)
-  assert.match(format(r),/33 \| 10 \| 2 \| 18446744073709551615/)
+  assert.match(format(r),/33 \| 2560 \| 2 \| 18446744073709551615/)
   assert.match(format(r),/WARNING/)
 })
 

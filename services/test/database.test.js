@@ -42,7 +42,7 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
   const {prepare}=require('../proving/scheduler')
   assert.equal(await prepare(db,chain,10),1)
   assert.equal((await db.one("SELECT energy FROM m3ter_payloads WHERE queue_status='ready'")).energy,max.toString())
-  const consumed={snapshot:async()=>({meter:async()=>({key,account:max/1000n})})}
+  const consumed={snapshot:async()=>({meter:async()=>({key,account:max/256n})})}
   assert.equal(await prepare(db,consumed,10),0)
   assert.equal((await db.one("SELECT count(*)::int AS n FROM m3ter_payloads WHERE NOT is_verified")).n,0)
   assert.equal((await ingest(db,consumed,[action(4)],'https')).discarded,1)
@@ -56,7 +56,7 @@ test('PostgreSQL keeps only canonical validated actions despite mixed input and 
  } finally {pgp.end()}
 })
 
-test('finalized Wh retire covered rows and leave a skipped neighboring word eligible', {skip:!process.env.TEST_DATABASE_URL}, async()=>{
+test('finalized 256 mWh counts retire covered rows and leave a skipped neighboring word eligible', {skip:!process.env.TEST_DATABASE_URL}, async()=>{
   const pgp=require('pg-promise')(), db=pgp(process.env.TEST_DATABASE_URL)
   try {
     await db.none('TRUNCATE m3ter_payloads')
@@ -64,7 +64,7 @@ test('finalized Wh retire covered rows and leave a skipped neighboring word elig
     const secret=new Uint8Array(32).fill(46),key=Buffer.from(ed25519.getPublicKey(secret)).toString('hex')
     const account = new Map()
     const chain={snapshot:async()=>({meter:async id=>({key,account:account.get(id)??0n})})}
-    const batch = [[0,999],[0,1999],[4,2000]].map(([m3ter_id,n])=>{
+    const batch = [[0,255],[0,511],[4,512]].map(([m3ter_id,n])=>{
       const b=Buffer.alloc(9); b.writeBigUInt64BE(BigInt(n),1)
       return {m3ter_id,message:b.toString('hex')+Buffer.from(ed25519.sign(b,secret)).toString('hex')}
     })
@@ -73,7 +73,7 @@ test('finalized Wh retire covered rows and leave a skipped neighboring word elig
     account.set(0,1n)
     assert.equal(await prepare(db,chain),1)
     assert.deepEqual(await db.any('SELECT energy,queue_status FROM m3ter_payloads ORDER BY energy'),[
-      {energy:'1999',queue_status:'consumed'}, {energy:'2000',queue_status:'ready'}
+      {energy:'511',queue_status:'consumed'}, {energy:'512',queue_status:'ready'}
     ])
   } finally {pgp.end()}
 })
