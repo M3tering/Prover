@@ -33,9 +33,9 @@ fn end_to_end_and_export() {
     let i = fixture();
     let t = execute(&i).unwrap();
     assert_eq!(t.updates.len(), 3);
-    assert_eq!(unpack(t.updates[0].claims, 0), 25);
-    assert_eq!(unpack(t.updates[0].claims, 3), 99);
-    assert_eq!(unpack(t.updates[1].claims, 0), 1);
+    assert_eq!(unpack(t.updates[0].claims, 0), 100);
+    assert_eq!(unpack(t.updates[0].claims, 3), 390);
+    assert_eq!(unpack(t.updates[1].claims, 0), 6);
     assert_eq!(t.public_values.as_slice().len(), 32);
     if let Ok(dir) = std::env::var("FIXTURE_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -83,14 +83,14 @@ fn untrusted_guest_input_is_checked_independently() {
     assert_ne!(execute(&bad).unwrap().public_values, t.public_values);
 }
 #[test]
-fn grouping_and_sub_wh_precision() {
+fn grouping_and_sub_unit_precision() {
     let mut i = fixture();
     i.actions.retain(|m, _| *m == 0 || *m == 3);
     assert_eq!(execute(&i).unwrap().updates.len(), 1);
     i = fixture();
     i.actions.retain(|m, _| *m == 4);
     let t = execute(&i).unwrap();
-    assert_eq!(unpack(t.updates[0].claims, 0), 1);
+    assert_eq!(unpack(t.updates[0].claims, 0), 6);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn four_byte_slot_boundary_is_preserved() {
         assert_eq!(t.payload.len(), 32);
         assert_eq!(&t.payload[..4], &(slot as u32).to_be_bytes());
         for lane in 0..4 {
-            assert_eq!(unpack(t.updates[0].claims, lane), (u64::MAX - lane) / 1000);
+            assert_eq!(unpack(t.updates[0].claims, lane), (u64::MAX - lane) >> 8);
         }
     }
 }
@@ -148,7 +148,7 @@ fn duplicates_reordering_and_skips_converge() {
         action(&key, u64::MAX),
     ]);
     let t = execute(&input).unwrap();
-    assert_eq!(unpack(t.updates[0].claims, 0), u64::MAX / 1000);
+    assert_eq!(unpack(t.updates[0].claims, 0), u64::MAX >> 8);
     input.actions.get_mut(&0).unwrap().reverse();
     assert_eq!(execute(&input).unwrap().public_values, t.public_values);
     input.actions.insert(0, vec![action(&key, 0)]);
@@ -176,9 +176,9 @@ fn signed_domain_and_key_are_required() {
 fn floor_only_after_selecting_the_signed_maximum() {
     let mut i = fixture();
     let key = SigningKey::from_bytes(&[42; 32]);
-    i.actions = BTreeMap::from([(0, vec![action(&key, 999)])]);
+    i.actions = BTreeMap::from([(0, vec![action(&key, 255)])]);
     assert!(execute(&i).is_err());
-    i.actions.get_mut(&0).unwrap().push(action(&key, 1001));
+    i.actions.get_mut(&0).unwrap().push(action(&key, 256));
     assert_eq!(unpack(execute(&i).unwrap().updates[0].claims, 0), 1);
 }
 
@@ -225,4 +225,22 @@ fn shared_nodes_do_not_authorize_another_path() {
     }
     proof.paths[0] = path;
     assert!(proof.storage(B256::ZERO).verify(0, 0, &key).is_err());
+}
+
+#[test]
+fn signed_mwh_settles_only_complete_units() {
+    let k = SigningKey::from_bytes(&[42; 32]);
+    let mut i = fixture();
+    i.actions.retain(|&id, _| id == 0);
+    for mwh in [1, 255, 256, 257, 511, 512, 999, 1000, 1023, 1024, u64::MAX] {
+        i.actions.insert(0, vec![action(&k, mwh)]);
+        let result = execute(&i);
+        if mwh < 256 {
+            assert!(result.is_err());
+            continue;
+        }
+        let t = result.unwrap();
+        assert_eq!(&t.payload[25..], &mwh.to_be_bytes()[..7]);
+        assert_eq!(unpack(t.updates[0].claims, 0) * 256, mwh & !255);
+    }
 }

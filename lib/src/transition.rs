@@ -1,4 +1,4 @@
-//! Anchored key proofs and monotonic whole-Wh claims.
+//! Anchored key proofs and monotonic claims in 256 mWh units.
 use crate::{
     accounting,
     anchor::{Anchor, Proof},
@@ -13,7 +13,13 @@ pub const MAX_SLOT: u64 = u32::MAX as u64;
 const DOMAIN: usize = 32 + 20;
 const READING: usize = 8 + 32 + 9 + 64;
 const RECORD: usize = 32;
-pub const MAX_WH: u64 = (1 << 56) - 1;
+pub const ACCOUNT_UNIT_MWH: u64 = 256;
+pub const MAX_UNITS: u64 = u64::MAX / ACCOUNT_UNIT_MWH;
+
+/// The signed account stays in mWh. Discard its low byte only at settlement.
+pub const fn units(mwh: u64) -> u64 {
+    mwh / ACCOUNT_UNIT_MWH
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +43,7 @@ pub struct Transition {
 }
 pub fn unpack(word: U256, lane: u64) -> u64 {
     assert!(lane < 4);
-    ((word >> (lane as usize * 56)) & U256::from(MAX_WH)).to::<u64>()
+    ((word >> (lane as usize * 56)) & U256::from(MAX_UNITS)).to::<u64>()
 }
 
 /// Host-side selection. A scheduled batch already has one maximum per ID.
@@ -125,11 +131,11 @@ pub fn transcript(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
             let key: &[u8; 32] = row[8..40].try_into().unwrap();
             storage.verify(index, id, key)?;
             index += 1;
-            let wh = accounting::verify(key, &row[40..49], &row[49..])? / 1000;
-            if wh == 0 || wh > MAX_WH {
-                return Err("account outside whole Wh range");
+            let claim = units(accounting::verify(key, &row[40..49], &row[49..])?);
+            if claim == 0 {
+                return Err("account below one settlement unit");
             }
-            claims[21 - lane * 7..28 - lane * 7].copy_from_slice(&wh.to_be_bytes()[1..]);
+            claims[21 - lane * 7..28 - lane * 7].copy_from_slice(&claim.to_be_bytes()[1..]);
         }
         bytes.extend((slot as u32).to_be_bytes());
         bytes.extend(claims);
