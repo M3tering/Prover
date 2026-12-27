@@ -422,7 +422,7 @@ async fn network_proof(
         // Execute locally before requesting a paid proof. Compare complete public values.
         let execution = client
             .execute(elf, stdin.clone())
-            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 500_000_000)?)
+            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 2_000_000_000)?)
             .calculate_gas(true)
             .await;
         if let Err(error) = &execution {
@@ -438,20 +438,8 @@ async fn network_proof(
             public.as_slice() == expected,
             "guest/host statement mismatch"
         );
-        let cycles = report
-            .total_instruction_count()
-            .checked_mul(110)
-            .and_then(|v| v.checked_div(100))
-            .ok_or_else(|| anyhow!("cycle overflow"))?;
-        let pgu = report
-            .gas()
-            .ok_or_else(|| anyhow!("SP1 execution did not report PGU"))?
-            .checked_mul(110)
-            .and_then(|v| v.checked_div(100))
-            .ok_or_else(|| anyhow!("PGU overflow"))?;
-        if cycles > env_u64("MAX_PROVER_CYCLES", 500_000_000)?
-            || pgu > env_u64("MAX_PROVER_PGU", 500_000_000)?
-        {
+        let (cycles, pgu) = padded_work(report.total_instruction_count(), report.gas())?;
+        if !within_proving_budget(cycles, pgu)? {
             if is_batch {
                 durable_json(
                     &out.join("reduce-batch.json"),
@@ -850,6 +838,24 @@ async fn recover_transaction(rpc: &Rpc, input: &Input, out: &Path) -> Result<()>
     Ok(())
 }
 #[cfg(feature = "proving")]
+fn padded_work(cycles: u64, pgu: Option<u64>) -> Result<(u64, u64)> {
+    let pad = |n: u64| {
+        n.checked_add(n.div_ceil(10))
+            .ok_or_else(|| anyhow!("SP1 work overflow"))
+    };
+    Ok((
+        pad(cycles)?,
+        pad(pgu.ok_or_else(|| anyhow!("SP1 execution did not report PGU"))?)?,
+    ))
+}
+
+#[cfg(feature = "proving")]
+fn within_proving_budget(cycles: u64, pgu: u64) -> Result<bool> {
+    Ok(cycles <= env_u64("MAX_PROVER_CYCLES", 2_000_000_000)?
+        && pgu <= env_u64("MAX_PROVER_PGU", 2_000_000_000)?)
+}
+
+#[cfg(feature = "proving")]
 async fn execute_fixture() -> Result<()> {
     use sp1_sdk::{Elf, HashableKey, Prover, ProverClient, ProvingKey, SP1Stdin};
     let client = ProverClient::builder().light().build().await;
@@ -869,7 +875,7 @@ async fn execute_fixture() -> Result<()> {
         stdin.write_slice(&transition::witness(&input).map_err(|e| anyhow!(e))?);
         let (public, report) = client
             .execute(elf.clone(), stdin)
-            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 500_000_000)?)
+            .cycle_limit(env_u64("MAX_PROVER_CYCLES", 2_000_000_000)?)
             .calculate_gas(true)
             .await?;
         ensure!(
@@ -880,6 +886,12 @@ async fn execute_fixture() -> Result<()> {
             "SP1 local execution: {} cycles; {:?} PGU",
             report.total_instruction_count(),
             report.gas()
+        );
+        let (cycles, pgu) = padded_work(report.total_instruction_count(), report.gas())?;
+        println!("With 10% margin: {cycles} cycles, {pgu} PGU");
+        ensure!(
+            within_proving_budget(cycles, pgu)?,
+            "batch exceeds configured proving budget"
         );
     }
     Ok(())

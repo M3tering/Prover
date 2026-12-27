@@ -104,6 +104,7 @@ pub fn transcript(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut bytes = Vec::with_capacity(DOMAIN + 32 + readings.len() / READING * RECORD);
     bytes.extend_from_slice(&raw[..DOMAIN]);
     bytes.extend(keccak256(&proof.header).0);
+    let mut storage = proof.storage(root);
     let mut index = 0;
     let mut previous = None;
     let mut rows = readings.chunks_exact(READING).peekable();
@@ -122,7 +123,7 @@ pub fn transcript(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
             previous = Some(id);
             let lane = (id % 4) as usize;
             let key: &[u8; 32] = row[8..40].try_into().unwrap();
-            proof.verify(root, index, id, key)?;
+            storage.verify(index, id, key)?;
             index += 1;
             let wh = accounting::verify(key, &row[40..49], &row[49..])? / 1000;
             if wh == 0 || wh > MAX_WH {

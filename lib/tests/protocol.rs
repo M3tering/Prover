@@ -181,3 +181,48 @@ fn floor_only_after_selecting_the_signed_maximum() {
     i.actions.get_mut(&0).unwrap().push(action(&key, 1001));
     assert_eq!(unpack(execute(&i).unwrap().updates[0].claims, 0), 1);
 }
+
+#[test]
+fn shared_nodes_do_not_authorize_another_path() {
+    use alloy_primitives::keccak256;
+    use alloy_trie::{proof::verify_proof, Nibbles};
+    use m3tering_protocol::anchor::key_slot;
+    let mut i = fixture();
+    i.actions = (0..256).map(|id| (id, vec![])).collect();
+    i.keys = (0..64)
+        .map(|slot| (slot, [B256::repeat_byte(slot as u8 + 1); 4]))
+        .collect();
+    support::attach(&mut i);
+    let mut proof = i.anchor.proof(i.actions.keys().copied()).unwrap();
+    let root = proof.root(i.rollup, i.anchor.number).unwrap();
+    let mut cache = proof.storage(root);
+    for id in 0..256 {
+        let key = i.keys[&(id / 4)][0].0;
+        verify_proof(
+            root,
+            Nibbles::unpack(keccak256(key_slot(id))),
+            Some(alloy_rlp::encode(U256::from_be_bytes(key))),
+            &i.anchor.storage[&id],
+        )
+        .unwrap();
+        cache.verify(id as usize, id, &key).unwrap();
+        assert!(cache.verify(id as usize, id, &[0; 32]).is_err());
+        assert!(cache.verify(id as usize, id ^ 1, &key).is_err());
+    }
+    let key = i.keys[&0][0].0;
+    let path = proof.paths[0].clone();
+    let sibling = *proof.paths[1].last().unwrap();
+    for invalid in [
+        vec![u32::MAX],
+        path[..path.len() - 1].to_vec(),
+        [path.clone(), vec![sibling]].concat(),
+        [path[..path.len() - 1].to_vec(), vec![sibling]].concat(),
+    ] {
+        proof.paths[0] = invalid;
+        let mut cache = proof.storage(root);
+        cache.verify(1, 1, &key).unwrap();
+        assert!(cache.verify(0, 0, &key).is_err());
+    }
+    proof.paths[0] = path;
+    assert!(proof.storage(B256::ZERO).verify(0, 0, &key).is_err());
+}

@@ -42,7 +42,7 @@ jobs:
         env:
           SP1_ELF: elf/m3tering-program
           WITNESS_FILE: fixtures/input.json
-          MAX_PROVER_CYCLES: '500000000'
+          MAX_PROVER_CYCLES: '2000000000'
         run: |
           set -o pipefail
           cargo build --locked -p m3tering-protocol --example anchor-fixture

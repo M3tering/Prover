@@ -132,8 +132,8 @@ fn sepolia_header_and_live_storage_path() -> Result<()> {
     add_paths(&mut anchor, addr, &[7], &mut keys, p)?;
     let proof = anchor.proof([7].into_iter()).unwrap();
     let root = proof.root(addr, anchor.number).unwrap();
-    proof.verify(root, 0, 7, &keys[&1][3].0).unwrap();
-    assert!(proof.verify(root, 0, 6, &keys[&1][3].0).is_err());
+    proof.storage(root).verify(0, 7, &keys[&1][3].0).unwrap();
+    assert!(proof.storage(root).verify(0, 6, &keys[&1][3].0).is_err());
     assert!(add_paths(&mut anchor, addr, &[6], &mut keys, p).is_err());
     let mut altered = b.clone();
     altered["slotNumber"] = json!("0x1");
