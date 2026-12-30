@@ -2,7 +2,7 @@
   "program_key": "0x00804d34d464bb9145c6a5b3eaa07b8df52229d2b7aacc051ff2dd9a797d997f",
   "elf_sha256": "77bb5c7e271c93dc741bcb1befc34ecead8bbc04e127a708faf0f73274380848",
   "guest_commit": "fae86f2f98d49b14810ce9c17af57654ebe4358f",
-  "rollup_commit": "0164e50565cab943cd6a868da4c2cfd1b4ba5f65",
+  "rollup_commit": "7f8d017accf8391758db6537efadda959f27edd2",
   "format": 0,
   "account_bits": 56,
   "account_unit": "256 mWh",

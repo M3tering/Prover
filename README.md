@@ -88,6 +88,8 @@ For a gossip-only prover, leave `HTTP_PORT` blank. The API omits `POST /batch-pa
 
 ### Send a reading
 
+For identity lookup, `m3terId(key)` returns the original ID on this Rollup even after rotation or revocation. A fork starts with an empty registry. Provers authenticate the active nonzero `publicKey(id)` at the anchor block. Reverse lookup alone cannot authorize a reading or date a signature.
+
 The M3ter NFT owner calls `setPublicKey(id, key)` on the Rollup before the first submission. Send a JSON object with a numeric `m3ter_id` and a hex string named `message`. This adapter concatenates the nine signed bytes and 64 signature bytes, ignoring any suffix. For a cumulative 1,250 mWh, sign the raw bytes represented by `0000000000000004e2`.
 
 ```json
