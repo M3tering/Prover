@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod accounting;
+pub mod anchor;
 pub mod transition;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

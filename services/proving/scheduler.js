@@ -1,12 +1,12 @@
 'use strict'
 const fs = require('node:fs')
 const path = require('node:path')
+const { keccak256, toQuantity } = require('ethers')
 const { spawn } = require('node:child_process')
 const { requestDetails, failurePolicy } = require('./sp1-recovery')
-const { authenticate } = require('../validation')
+const { ACCOUNT_UNIT_MWH, authenticate, decode } = require('../validation')
 
-// Refresh eligibility against one confirmed chain snapshot. A missing nonce waits;
-// it cannot stall unrelated meters. Recheck invalidated signatures after rotation.
+// One authenticated maximum per meter. A stale key must not hide a lower valid total.
 async function prepare(db, chain, limit = 10000) {
   const snapshot = await chain.snapshot('finalized')
   const meters = await db.any('SELECT DISTINCT m3ter_id FROM m3ter_payloads WHERE NOT is_verified ORDER BY m3ter_id')
@@ -20,39 +20,25 @@ async function prepare(db, chain, limit = 10000) {
     await tx.none(`UPDATE m3ter_payloads SET queue_status='pending',reason=NULL
       WHERE NOT is_verified AND queue_status='ready'`)
     let selected = 0
-    for (const { id, key, nonce, account } of states) {
+    for (const { id, key, account } of states) {
       await tx.none(`UPDATE m3ter_payloads SET is_verified=true,queue_status='consumed',reason=NULL,checked_at=now()
-        WHERE m3ter_id=$1 AND NOT is_verified AND nonce <= $2`, [id, nonce])
+        WHERE m3ter_id=$1 AND NOT is_verified AND energy < $2`, [id, ((account + 1n) * ACCOUNT_UNIT_MWH).toString()])
       if (selected === limit) continue
-      // Only a consecutive prefix can enter the guest. The batch limit counts
-      // accepted actions, so a gap in one meter never consumes another's budget.
-      const rows = await tx.any(`SELECT id,nonce,energy,message,signature FROM m3ter_payloads
-        WHERE m3ter_id=$1 AND NOT is_verified AND nonce BETWEEN $2 AND $3
-        ORDER BY nonce`, [id, nonce + 1, nonce + limit - selected])
-      const ready = []
-      let energy = 0n
+      const rows = await tx.any(`SELECT id,energy,message,signature FROM m3ter_payloads
+        WHERE m3ter_id=$1 AND NOT is_verified ORDER BY energy DESC FOR UPDATE`, [id])
       for (const row of rows) {
-        const next = nonce + ready.length + 1
-        let reason
-        if (Number(row.nonce) !== next) reason = 'nonce gap'
-        else {
-          try {
-            authenticate(row, key)
-            if (parseInt(row.message.slice(0, 8), 16) !== next ||
-                parseInt(row.message.slice(8), 16) !== Number(row.energy)) throw Error('fields')
-            energy += BigInt(row.energy)
-            if (account + energy / 1000n > (1n << 40n) - 1n) reason = 'account capacity exhausted'
-          } catch { reason = 'invalid signed action for current key' }
+        try {
+          const reading = decode({ m3ter_id: id, message: row.message + row.signature })
+          if (reading.energy !== BigInt(row.energy) || row.message !== reading.message ||
+              row.signature !== reading.signature) throw Error('fields')
+          authenticate(reading, key)
+        } catch {
+          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason='invalid signed account for current key',checked_at=now() WHERE id=$1", [row.id])
+          continue
         }
-        if (reason) {
-          await tx.none("UPDATE m3ter_payloads SET queue_status='waiting',reason=$2,checked_at=now() WHERE id=$1", [row.id, reason])
-          break
-        }
-        ready.push(row.id)
-      }
-      if (ready.length) {
-        await tx.none("UPDATE m3ter_payloads SET queue_status='ready',reason=NULL,checked_at=now() WHERE id=ANY($1::int[])", [ready])
-        selected += ready.length
+        await tx.none("UPDATE m3ter_payloads SET queue_status='ready',reason=NULL,checked_at=now() WHERE id=$1", [row.id])
+        selected++
+        break
       }
     }
     return selected
@@ -79,6 +65,34 @@ function firstCheckAt(root, interval, now = Date.now()) {
   }
   return latest ? Math.max(now, latest + interval * 1000) : now
 }
+async function superseded(chain, input, transition) {
+  if (input.rollup.toLowerCase() !== chain.rollup.toLowerCase() || BigInt(input.chain_id) !== BigInt(chain.chainId)) {
+    throw Error('recovery domain mismatch')
+  }
+  const finalized = await chain.snapshot('finalized')
+  const block = finalized.block.hash
+  const anchor = input.anchor.number
+  if (!Number.isSafeInteger(anchor) || anchor < 0) throw Error('invalid saved anchor')
+  if (Number(finalized.block.number) < anchor) throw Error('waiting for finalized anchor')
+  if (Number(finalized.block.number) - anchor >= 8191) return { block, reason: 'anchor expired' }
+  const header = await chain.rpc('eth_getBlockByNumber', [toQuantity(anchor), false])
+  if (header.hash !== keccak256(input.anchor.header)) return { block, reason: 'anchor replaced' }
+  let useful = false, skipped = false
+  if (!transition.updates.length) throw Error('empty recovery batch')
+  for (const { slot, claims } of transition.updates) {
+    const word = BigInt(claims)
+    if (word <= 0n || word >> 224n) throw Error('invalid recovery claims')
+    for (let lane = 0; lane < 4; lane++) {
+      const claim = BigInt.asUintN(56, word >> BigInt(lane * 56))
+      if (!claim) continue
+      const meter = await finalized.meter(Number(slot) * 4 + lane)
+      if (meter.checkpoint > anchor) { skipped = true; break }
+      if (claim > meter.account) useful = true
+    }
+  }
+  if (!useful) return { block, reason: skipped ? 'all claims covered or checkpointed at finality' : 'all claims covered at finality' }
+}
+
 function startWorker(db, chain, state, lookupRequest = requestDetails, guard = job => job(), root = process.env.BATCH_DIR || '/data/batches') {
   fs.mkdirSync(root, { recursive: true })
   state = new Proxy(state, { set(object, name, value) {
@@ -142,10 +156,26 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     }
     return policy
   }
+  // Gas admission and queue size may already have cut a large MAX_ACTIONS
+  // down to a much smaller witness. Never execute that same oversized set again.
+  function reducedLimit(out, limit) {
+    const count = has(out, 'input.json') ? Object.keys(read(out, 'input.json').actions).length : limit
+    return Math.floor(Math.min(limit, count) / 2)
+  }
   async function recoverBatch(original) {
     const replacement = path.join(original, 'replacement')
     const retryPaid = ['paid-attempt.json', 'request.json', 'proof.bin', 'transaction.json'].some(file => has(replacement, file))
     const out = retryPaid ? replacement : original
+    // A competing proof can cover some claims without invalidating the rest.
+    // Always recover signed transactions and leave ambiguous payments paused.
+    if (!has(out, 'transaction.json') && (has(out, 'request.json') || has(out, 'proof.bin'))) {
+      const decision = await superseded(chain, read(out, 'input.json'), read(out, 'transition.json'))
+      if (decision) {
+        mark(original, 'superseded.json', decision)
+        state.worker = decision.reason
+        return
+      }
+    }
     if (['proof.bin', 'transaction.json'].some(file => has(out, file))) {
       state.worker = 'recovering saved proof or transaction'
       await runHost(out, 'recover')
@@ -164,17 +194,6 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
     }
     if (policy !== 'replace' || retryPaid) {
       state.worker = 'needs review: terminal SP1 request ' + requestId
-      return
-    }
-    const snapshot = await chain.snapshot('finalized')
-    let pending = false
-    for (const [id, actions] of Object.entries(read(original, 'input.json').actions)) {
-      const { nonce } = await snapshot.meter(Number(id))
-      if (actions.some(action => parseInt(action.message.slice(0, 8), 16) > nonce)) pending = true
-    }
-    if (!pending) {
-      mark(original, 'superseded.json', { requestId, block: snapshot.block.hash })
-      state.worker = 'original readings already committed'
       return
     }
     if (!await queueReady()) { state.worker = 'waiting for eligible readings'; return }
@@ -197,7 +216,8 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
         return
       }
       if (!has(replacement, 'reduce-batch.json') || limit <= 1) return
-      limit = Math.max(1, Math.floor(limit / 2))
+      limit = reducedLimit(replacement, limit)
+      if (!limit) return
     }
   }
   async function tick() {
@@ -225,7 +245,8 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
             break
           }
           if (exit === 0 || maxActions <= 1 || fs.existsSync(path.join(out,'paid-attempt.json')) || !fs.existsSync(path.join(out,'reduce-batch.json'))) break
-          maxActions = Math.max(1, Math.floor(maxActions / 2))
+          maxActions = reducedLimit(out, maxActions)
+          if (!maxActions) break
           console.log(`Reducing local execution batch to ${maxActions} actions before any proof purchase`)
         }
       })
@@ -242,4 +263,4 @@ function startWorker(db, chain, state, lookupRequest = requestDetails, guard = j
   timer = setTimeout(() => { activeTask = tick() }, delay)
   return { async stop() { stopping = true; clearTimeout(timer); if (child) child.kill('SIGTERM'); await activeTask } }
 }
-module.exports = { prepare, unresolved, startWorker, firstCheckAt }
+module.exports = { superseded, prepare, unresolved, startWorker, firstCheckAt }

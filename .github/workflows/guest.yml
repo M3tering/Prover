@@ -1,0 +1,76 @@
+name: Build guest candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [denoncer]
+    paths: ['lib/**', 'program/**', 'Cargo.*', 'ops/build-guest', '.github/workflows/guest.yml']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned SP1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/succinctlabs/sp1/8252c2905ce32964df68248117015c61ebb854db/sp1up/sp1up -o "$RUNNER_TEMP/sp1up"
+          bash "$RUNNER_TEMP/sp1up" --version v6.3.1
+          echo "$HOME/.sp1/bin" >> "$GITHUB_PATH"
+      - name: Build and derive verification key
+        run: |
+          FIXTURE_DIR="$PWD/candidate" cargo test --locked -p m3tering-protocol
+          ./ops/build-guest
+          cp elf/m3tering-program candidate/program.elf
+          cd candidate
+          SP1_PROVER=light cargo prove vkey --elf program.elf | tee program.key
+          sha256sum program.elf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-candidate
+          path: candidate/
+
+  capacity:
+    needs: guest
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_PANIC: unwind
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-candidate
+          path: candidate
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capacity
+      - name: Build offline executor
+        run: |
+          cargo build --locked --release -p m3tering-prover --features proving
+          cargo build --locked --release -p m3tering-protocol --example anchor-fixture
+      - name: Execute 4,800 signatures with authenticated storage paths
+        env:
+          SP1_ELF: candidate/program.elf
+          WITNESS_FILE: small.json
+        run: |
+          set -eo pipefail
+          df -h /dev/shm
+          node ops/account-fixture.cjs 8 4 | target/release/examples/anchor-fixture > small.json
+          node ops/account-fixture.cjs 1200 4 | target/release/examples/anchor-fixture > full.json
+          /usr/bin/time -v target/release/m3tering-prover execute-fixture full.json | tee capacity.log
+          grep -Fx "Executing 1200 words, 4800 signed claims" capacity.log
+          grep -F "Program verification key: $(tail -1 candidate/program.key)" capacity.log
+          cat capacity.log >> "$GITHUB_STEP_SUMMARY"

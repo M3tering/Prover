@@ -49,7 +49,7 @@ const events = new Interface([
   'event KeyChanged(uint64 indexed id,bytes32 key)',
   'event StateCommitted(bytes updates)'
 ])
-async function discover(rpc, parent, height) {
+async function discover(rpc, parent, height, historicalKeys = new Set()) {
   // The supported parent has continuously deployed code since creation.
   let lo = 0,
     hi = height
@@ -79,7 +79,10 @@ async function discover(rpc, parent, height) {
     }
     for (const log of logs) {
       const event = events.parseLog(log)
-      if (event.name === 'KeyChanged') ids.add(Number(event.args.id))
+      if (event.name === 'KeyChanged') {
+        ids.add(Number(event.args.id))
+        if (event.args.key !== ZeroHash) historicalKeys.add(event.args.key)
+      }
       else {
         const records = Buffer.from(getBytes(event.args.updates))
         if (records.length % 36) throw Error('Unsupported parent record format')
@@ -93,10 +96,11 @@ async function discover(rpc, parent, height) {
 
 async function snapshot(rpc, parent, b, account, candidates, output, chainId, queuedIds) {
   const tag = b.number
+  const historicalKeys = new Set()
   let ids = candidates
   if (ids === undefined) {
     try {
-      ids = await discover(rpc, parent, Number(BigInt(tag)))
+      ids = await discover(rpc, parent, Number(BigInt(tag)), historicalKeys)
     } catch (error) {
       if (!/pruned|historical state|history unavailable|missing trie/i.test(error.error?.message || ''))
         throw error
@@ -132,6 +136,8 @@ async function snapshot(rpc, parent, b, account, candidates, output, chainId, qu
       .filter((key) => key !== 0n)
       .map((key) => mappingSlot(key, 3))
   )
+  // Revoked signing identities remain reserved in slot 3.
+  await readSlots([...historicalKeys].map(key => mappingSlot(key, 3)))
   const length = storage.get(ZeroHash)
   if (length > 2n ** 32n) throw Error('Unsupported parent words layout')
   const records = concat(

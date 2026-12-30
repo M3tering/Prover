@@ -35,14 +35,23 @@ jobs:
         run: |
           ./ops/build-guest
           cmp release/program.elf elf/m3tering-program
-      - name: Execute authenticated fixture without buying a proof
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - name: Execute authenticated fixture and scaled account batches without buying proofs
         env:
           SP1_ELF: elf/m3tering-program
           WITNESS_FILE: fixtures/input.json
+          MAX_PROVER_CYCLES: '2000000000'
         run: |
-          cargo run --locked -p m3tering-prover --features proving -- execute-fixture | tee execution.log
+          set -o pipefail
+          cargo build --locked -p m3tering-protocol --example anchor-fixture
+          node ops/account-fixture.cjs 4 1 | target/debug/examples/anchor-fixture > "$RUNNER_TEMP/sparse.json"
+          node ops/account-fixture.cjs 8 4 | target/debug/examples/anchor-fixture > "$RUNNER_TEMP/dense.json"
+          target/debug/m3tering-prover execute-fixture "$RUNNER_TEMP/sparse.json" "$RUNNER_TEMP/dense.json" | tee execution.log
           key=$(jq -r .program_key release/program-build.json)
           grep -F "Program verification key: $key" execution.log
+          grep -F "Executing 8 words, 32 signed claims" execution.log
 
       - name: Reproduce genesis guest and execute the historical fork fixture
         run: |
@@ -50,9 +59,6 @@ jobs:
           ./genesis/build-guest
           cmp release/genesis.elf genesis/release/genesis.elf
           SP1_PROVER=light cargo prove vkey --elf release/genesis.elf | grep -Fx "$(jq -r .genesisVkey release/fork-rollup.json)"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.16.0'
       - run: npm ci --prefix services --ignore-scripts
       - run: node genesis/cli-test.cjs
         env:

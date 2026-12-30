@@ -48,6 +48,8 @@ async function main() {
     ])
   )
   const block = { ...data, hash: keccak256(header), transactions: [], uncles: [] }
+  let finalized = false
+  const calls = []
   const storage = new Map(slots)
   const request = ({ method, params, id }) => {
     const reply = { id, jsonrpc: '2.0' }
@@ -55,8 +57,13 @@ async function main() {
     if (method === 'eth_getBlockByNumber')
       return {
         ...reply,
-        result: params[0] === 'finalized' ? { ...block, number: toQuantity(fixture.blockNumber - 1) } : block
+        result: !finalized && params[0] === 'finalized' ? { ...block, number: toQuantity(fixture.blockNumber - 1) } : block
       }
+    if (method === 'eth_call') {
+      calls.push(params[0].to.toLowerCase())
+      // The gateway returns an unavailable route. Stop before any proof purchase.
+      return { ...reply, result: toBeHex(0, 64) }
+    }
     if (method === 'eth_getProof') {
       if (params[1].length || params[2] !== block.number)
         return {
@@ -116,6 +123,16 @@ async function main() {
       chainId: '11155111'
     })
     assert.deepEqual(await fs.readFile(path.join(out, 'witness.rlp')), witness)
+    // The historical parent predates the current payload and has no layout getters.
+    finalized = true
+    await assert.rejects(
+      exec(process.execPath, [path.join(__dirname, '../services/fork/cli.cjs'), 'recorded-sepolia', '--prove'], {
+        env: { ...env, FORK_OUTPUT: out, GENESIS_HOST: '/bin/false' },
+        timeout: 30000
+      }),
+      (err) => err.stderr.includes('SP1 Groth16 verifier route unavailable')
+    )
+    assert.deepEqual(calls, [require('../release/fork-rollup.json').verifier.toLowerCase()])
     assert.equal((await db.one('SELECT rollup FROM node_identity')).rollup, fixture.parent.toLowerCase())
     assert.equal((await db.one('SELECT count(*)::int AS n FROM rollup_forks')).n, 0)
     console.log(

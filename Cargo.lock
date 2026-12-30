@@ -3782,6 +3782,8 @@ name = "m3tering-protocol"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
  "ed25519-dalek",
  "hex",
  "serde",
@@ -3794,7 +3796,9 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-sol-types",
+ "alloy-trie",
  "anyhow",
  "fs2",
  "hex",
